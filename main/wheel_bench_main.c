@@ -63,9 +63,15 @@ static wheel_chan_cfg_t s_chan_cfg[WHEEL_COUNT];
  * 配置从 s_cfg 每拍现读现用，不跨任务共享可变结构。 */
 static servo_sim_t s_servo_sim;
 static servo_ledc_t s_servo_ledc;
-/* 自控舵机两路（v7 底板 J10/J11）：不接策略链，当前只做上电中位输出；
- * 将来 MPU6050 姿态控制逻辑从 s_servo_auto 的 set_us 接口接进来。 */
+/* 自控舵机两路（v7 底板 J10/J11）：不接策略链，输出只有一个中立位（可反转）。
+ * 与差速组同规矩，执行器的选择/初始化/寄存器写全在采样任务里做；将来 MPU6050
+ * 姿态控制逻辑接进来时只改 servo_auto_out_us() 算出的目标。 */
 static servo_ledc_auto_t s_servo_auto;
+static servo_sim_t s_servo_auto_sim;             /* 模拟舵机模型（可切） */
+static servo_auto_render_state_t s_servo_auto_disp; /* 采样任务写、ws_push 读 */
+static bool s_servo_auto_sim_ready;  /* 模型是否已建立时间基准（首次进入模拟） */
+static bool s_servo_auto_sim_active; /* 上一拍走的是模拟模型：只在切换沿停波 */
+static bool s_servo_auto_ledc_failed; /* 初始化失败过：不每 50ms 重试刷日志 */
 static strategy_config_t s_strat_cfg; /* 采样任务专用，不跨任务共享 */
 static servo_render_state_t s_servo_disp; /* 采样任务写、ws_push 读（同 disp 约定） */
 
@@ -450,6 +456,104 @@ static const telem_collector_ops_t s_servo_ops = {
     .reset_baseline = NULL,
 };
 
+/* ---- 自控舵机（J10/J11，独立于差速策略链） ---- */
+
+/* 中立位 → 实际输出：反转对 500..2500 量程做镜像（1500 不动），
+ * 1000..2000 的配置值映射后仍落在量程内。 */
+static uint32_t servo_auto_out_us(int ch)
+{
+    uint32_t us = s_cfg.servo_auto_neutral_us[ch];
+    return s_cfg.servo_auto_invert[ch] ? (SERVO_ACT_MIN_US + SERVO_ACT_MAX_US - us) : us;
+}
+
+/* 每拍推进：目标只由配置决定，执行器按 servo_auto_sim 二选一。
+ * 初始化/停波/写寄存器全落在采样任务上下文（与差速组同一条纪律）。 */
+static void servo_auto_step(uint32_t now_ms)
+{
+    uint32_t target[SERVO_LEDC_AUTO_CHANNELS];
+    for (int i = 0; i < SERVO_LEDC_AUTO_CHANNELS; i++) {
+        target[i] = servo_auto_out_us(i);
+    }
+
+    servo_auto_render_state_t *d = &s_servo_auto_disp;
+    d->sim = s_cfg.servo_auto_sim;
+
+    if (s_cfg.servo_auto_sim) {
+        if (!s_servo_auto_sim_ready) {
+            /* 起始位置就取当前目标：切进模拟时不该凭空跳一下 */
+            servo_sim_init(&s_servo_auto_sim, (float)s_cfg.servo_sim_speed_us_s, target);
+            s_servo_auto_sim_ready = true;
+        }
+        if (!s_servo_auto_sim_active) {
+            /* 从 LEDC 切过来：先停波，别让真舵机继续吃最后一条脉宽 */
+            if (s_servo_auto.inited) {
+                (void)servo_ledc_auto_stop(&s_servo_auto, 0);
+                (void)servo_ledc_auto_stop(&s_servo_auto, 1);
+            }
+            s_servo_auto_sim_active = true;
+        }
+        s_servo_auto_sim.max_rate_us_s = (float)s_cfg.servo_sim_speed_us_s;
+        for (int i = 0; i < SERVO_LEDC_AUTO_CHANNELS; i++) {
+            (void)servo_sim_ops.set_us(&s_servo_auto_sim, (uint8_t)i, target[i]);
+        }
+        (void)servo_sim_ops.step(&s_servo_auto_sim, now_ms);
+
+        servo_act_chan_state_t st[SERVO_ACT_CHANNELS];
+        (void)servo_sim_ops.get_state(&s_servo_auto_sim, st);
+        d->src = "sim";
+        for (int i = 0; i < SERVO_LEDC_AUTO_CHANNELS; i++) {
+            d->ch[i].invert = s_cfg.servo_auto_invert[i];
+            d->ch[i].neutral_us = (uint16_t)s_cfg.servo_auto_neutral_us[i];
+            d->ch[i].target_us = (uint16_t)target[i];
+            d->ch[i].cur_us = st[i].cur_us;
+            d->ch[i].reached = st[i].reached;
+        }
+        return;
+    }
+
+    s_servo_auto_sim_active = false;
+    if (!s_servo_auto.inited && !s_servo_auto_ledc_failed) {
+        esp_err_t e = servo_ledc_auto_init(&s_servo_auto, WHEEL_SERVO_GPIO_AUTO1,
+                                           WHEEL_SERVO_GPIO_AUTO2, target);
+        if (e != ESP_OK) {
+            /* 不静默退回模拟：日志留证，遥测 src 报 "none"，页面上看得见 */
+            ESP_LOGE(TAG, "自控舵机 LEDC 初始化失败(%d)，J10/J11 无输出", e);
+            s_servo_auto_ledc_failed = true;
+        }
+    }
+    if (s_servo_auto.inited) {
+        for (int i = 0; i < SERVO_LEDC_AUTO_CHANNELS; i++) {
+            (void)servo_ledc_auto_set_us(&s_servo_auto, (uint8_t)i, target[i]);
+        }
+        d->src = "ledc";
+    } else {
+        d->src = "none";
+    }
+    for (int i = 0; i < SERVO_LEDC_AUTO_CHANNELS; i++) {
+        d->ch[i].invert = s_cfg.servo_auto_invert[i];
+        d->ch[i].neutral_us = (uint16_t)s_cfg.servo_auto_neutral_us[i];
+        d->ch[i].target_us = (uint16_t)target[i];
+        /* 舵机不回传位置：能知道的只有"让它去哪"，reached 恒真 */
+        d->ch[i].cur_us = (float)target[i];
+        d->ch[i].reached = true;
+    }
+}
+
+static esp_err_t servo_auto_collector_render(void *ctx, char *buf, size_t len, size_t *used)
+{
+    (void)ctx;
+    return servo_auto_render_block(&s_servo_auto_disp, buf, len, used);
+}
+
+/* 与差速舵机同理：状态在 servo_auto_step 里推进，sample 留空 */
+static const telem_collector_ops_t s_servo_auto_ops = {
+    .type = TELEM_TYPE_SERVO_AUTO,
+    .init = NULL,
+    .sample = NULL,
+    .render = servo_auto_collector_render,
+    .reset_baseline = NULL,
+};
+
 static esp_err_t rc_collector_render(void *ctx, char *buf, size_t len, size_t *used)
 {
     (void)ctx;
@@ -486,6 +590,9 @@ static void sampler_task(void *arg)
 
         /* 舵机控制链：读刚更新的轮速，算目标、驱动执行器、填快照 */
         servo_control_step(now_ms);
+
+        /* 自控舵机：与差速组同节拍推进，但不吃策略状态机 */
+        servo_auto_step(now_ms);
     }
 }
 
@@ -633,6 +740,12 @@ void app_main(void)
              (unsigned long)cfg.servo_sim_speed_us_s,
              (double)cfg.lock_max_speed_rpm, (double)cfg.lock_max_delta_rpm,
              (unsigned long)cfg.lock_sync_stable_ms, cfg.manual_gate_enable);
+    ESP_LOGI(TAG, "servo_auto: sim=%d 中立位=[%lu,%lu] 反转=[%d,%d] 引脚=%d/%d",
+             cfg.servo_auto_sim,
+             (unsigned long)cfg.servo_auto_neutral_us[0],
+             (unsigned long)cfg.servo_auto_neutral_us[1],
+             cfg.servo_auto_invert[0], cfg.servo_auto_invert[1],
+             WHEEL_SERVO_GPIO_AUTO1, WHEEL_SERVO_GPIO_AUTO2);
     ESP_LOGI(TAG, "rc: sim=%d 模式/前/后=[%lu,%lu,%lu] 超时=%dms 引脚=%d/%d/%d",
              cfg.rc_sim, (unsigned long)cfg.rc_sim_us[0], (unsigned long)cfg.rc_sim_us[1],
              (unsigned long)cfg.rc_sim_us[2], WHEEL_RC_TIMEOUT_MS,
@@ -664,13 +777,9 @@ void app_main(void)
     /* 舵机执行器：起步用模拟模型，起始位置取配置里的解锁档（上电差速应松开）。
      * 采样任务起来之前初始化，无竞争。 */
     servo_sim_init(&s_servo_sim, (float)cfg.servo_sim_speed_us_s, cfg.servo_unlock_us);
-    /* 自控舵机 bring-up：上电即出 50Hz 中位，示波器/真舵机都能验两路口。
-     * 这一组独立于差速舵机的模拟/LEDC 选择，失败也只记日志，不挡启动。 */
-    esp_err_t auto_err = servo_ledc_auto_init(&s_servo_auto, WHEEL_SERVO_GPIO_AUTO1,
-                                              WHEEL_SERVO_GPIO_AUTO2, 1500);
-    if (auto_err != ESP_OK) {
-        ESP_LOGE(TAG, "自控舵机初始化失败(%d)，J10/J11 无输出", auto_err);
-    }
+    /* 自控舵机 bring-up 交给采样任务（servo_auto_step）：配置里的模拟开关
+     * 决定要不要占 LEDC，和差速组同一条纪律——初始化与寄存器写只在采样任务
+     * 上下文里发生。上电到第一拍之间引脚保持 app_main 开头钉低的电平。 */
     strategy_init();
     /* 遥控模型只清空状态；GPIO 捕获留给采样任务惰性初始化（与 LEDC 同规矩：
      * 引脚配置与中断挂载都在采样任务上下文里做） */
@@ -683,6 +792,8 @@ void app_main(void)
     ESP_LOGI(TAG, "servo collector register: %d", e);
     e = telem_register(&s_rc_ops, NULL);
     ESP_LOGI(TAG, "rc collector register: %d", e);
+    e = telem_register(&s_servo_auto_ops, NULL);
+    ESP_LOGI(TAG, "servo_auto collector register: %d", e);
 
     wifi_ap_start();
 

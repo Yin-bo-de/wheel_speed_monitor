@@ -411,7 +411,7 @@ static void test_unpack_rejects_bad_len_and_version(void)
 
     blob[0] = 0;
     TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_VERSION, cfg_params_unpack(blob, sizeof(blob), &cfg));
-    blob[0] = 9; /* 比当前版本（v8）更新 → 认不出来，拒绝 */
+    blob[0] = 10; /* 比当前版本（v9）更新 → 认不出来，拒绝 */
     TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_VERSION, cfg_params_unpack(blob, sizeof(blob), &cfg));
 
     /* v1 版本号但只有 31 字节：残缺，拒绝 */
@@ -449,6 +449,11 @@ static void test_unpack_rejects_bad_len_and_version(void)
     blob[0] = 7;
     TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, cfg_params_unpack(blob, 111, &cfg));
     TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_unpack(blob, 112, &cfg));
+
+    /* v8：127 字节残缺拒绝，128 字节照收（自控舵机字段随后取默认） */
+    blob[0] = 8;
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, cfg_params_unpack(blob, 127, &cfg));
+    TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_unpack(blob, 128, &cfg));
 
     TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, cfg_params_unpack(NULL, sizeof(blob), &cfg));
     TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, cfg_params_unpack(blob, sizeof(blob), NULL));
@@ -901,6 +906,130 @@ static void test_v6_blob_migrates_to_gate_defaults(void)
     TEST_ASSERT_EQUAL_INT(def.manual_gate_enable, cfg.manual_gate_enable);
 }
 
+/* 27. 自控舵机默认值：走 LEDC、不反转、中立位 1500 */
+static void test_servo_auto_defaults(void)
+{
+    cfg_params_t cfg;
+    cfg_params_default(&cfg);
+    TEST_ASSERT_FALSE(cfg.servo_auto_sim);
+    for (int i = 0; i < CFG_SERVO_AUTO_COUNT; i++) {
+        TEST_ASSERT_FALSE(cfg.servo_auto_invert[i]);
+        TEST_ASSERT_EQUAL_INT(1500, cfg.servo_auto_neutral_us[i]);
+    }
+}
+
+/* 28. 中立位边界 1000~2000 逐通道判：一路越界不掩盖另一路的合法值 */
+static void test_servo_auto_bounds(void)
+{
+    cfg_params_t cfg;
+    cfg_params_default(&cfg);
+
+    cfg.servo_auto_neutral_us[0] = CFG_SERVO_AUTO_US_MIN;
+    cfg.servo_auto_neutral_us[1] = CFG_SERVO_AUTO_US_MAX;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_validate(&cfg, "servo_auto_neutral_us"));
+
+    cfg.servo_auto_neutral_us[1] = CFG_SERVO_AUTO_US_MIN - 1;
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, cfg_params_validate(&cfg, "servo_auto_neutral_us"));
+    cfg.servo_auto_neutral_us[1] = 1500;
+    cfg.servo_auto_neutral_us[0] = CFG_SERVO_AUTO_US_MAX + 1;
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, cfg_params_validate(&cfg, "servo_auto_neutral_us"));
+    cfg.servo_auto_neutral_us[0] = 1500;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_validate(&cfg, "servo_auto_neutral_us"));
+}
+
+/* 29. v9 往返：自控舵机三组字段保真，前面各段不串位 */
+static void test_pack_unpack_v9_roundtrip(void)
+{
+    cfg_params_t a, b;
+    cfg_params_default(&a);
+    a.servo_auto_sim = true;
+    a.servo_auto_invert[0] = true;
+    a.servo_auto_invert[1] = false;
+    a.servo_auto_neutral_us[0] = 1430;
+    a.servo_auto_neutral_us[1] = 1620;
+    a.gear_ratio[2] = 1.5f;
+    a.servo_lock_us[1] = 900;
+
+    uint8_t blob[CFG_PARAMS_BLOB_SIZE];
+    TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_pack(&a, blob, sizeof(blob)));
+    TEST_ASSERT_EQUAL_INT(CFG_PARAMS_BLOB_VERSION, blob[0]);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_unpack(blob, sizeof(blob), &b));
+
+    TEST_ASSERT_TRUE(b.servo_auto_sim);
+    TEST_ASSERT_TRUE(b.servo_auto_invert[0]);
+    TEST_ASSERT_FALSE(b.servo_auto_invert[1]);
+    TEST_ASSERT_EQUAL_INT(1430, b.servo_auto_neutral_us[0]);
+    TEST_ASSERT_EQUAL_INT(1620, b.servo_auto_neutral_us[1]);
+    /* 旧段跟着一起保真：新段没有挤掉旧段的偏移 */
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, 1.5f, b.gear_ratio[2]);
+    TEST_ASSERT_EQUAL_INT(900, b.servo_lock_us[1]);
+}
+
+/* 按八期（v8）布局手工拼一条 128 字节 blob：尾部是齿轮比，没有自控舵机段。
+ * 同样不复用打包代码，模拟旧固件写下的真实字节流。 */
+static void build_v8_blob(uint8_t buf[128])
+{
+    memset(buf, 0, 128);
+    buf[0] = 8;     /* v8 版本号 */
+    buf[32] = 1;    /* servo_sim */
+    buf[33] = 0x03; /* 两轴使能 */
+    buf[34] = CFG_SERVO_MODE_AUTO;
+    uint16_t unlock[2] = {1500, 1500};
+    uint16_t lock[2] = {2000, 2000};
+    uint16_t manual[2] = {1500, 1500};
+    memcpy(buf + 35, unlock, 4);
+    memcpy(buf + 39, lock, 4);
+    memcpy(buf + 43, manual, 4);
+    float engage = 0.30f, min_rpm = 10.0f;
+    memcpy(buf + 47, &engage, 4);
+    memcpy(buf + 51, &min_rpm, 4);
+    uint32_t hold = 3000, hold_max = 30000, probe = 2000, speed = 3000;
+    memcpy(buf + 55, &hold, 4);
+    memcpy(buf + 59, &hold_max, 4);
+    memcpy(buf + 63, &probe, 4);
+    memcpy(buf + 67, &speed, 4);
+    buf[76] = 0; /* rc_sim */
+    uint16_t sim[3] = {1000, 1500, 1500};
+    memcpy(buf + 77, sim, 6);
+    buf[84] = CFG_CAM_POLICY_ON_DEMAND;
+    buf[85] = CFG_CAM_RES_QVGA;
+    buf[86] = 12;
+    buf[87] = 15;
+    uint32_t overlay = CFG_CAM_OVERLAY_ALL;
+    memcpy(buf + 88, &overlay, 4);
+    uint32_t confirm = 3000;
+    memcpy(buf + 92, &confirm, 4);
+    float gate_speed = 60.0f, gate_delta = 40.0f;
+    memcpy(buf + 96, &gate_speed, 4);
+    memcpy(buf + 100, &gate_delta, 4);
+    uint32_t stable = 300;
+    memcpy(buf + 104, &stable, 4);
+    buf[108] = 1; /* manual_gate_enable */
+    float gear[4] = {2.0f, 2.0f, 1.0f, 1.0f};
+    memcpy(buf + 112, gear, 16);
+}
+
+/* 30. v8 blob 迁移：旧字段原样解出，自控舵机取默认（LEDC、不反转、1500） */
+static void test_v8_blob_migrates_to_auto_defaults(void)
+{
+    uint8_t v8[128];
+    build_v8_blob(v8);
+
+    cfg_params_t cfg;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_unpack(v8, sizeof(v8), &cfg));
+
+    TEST_ASSERT_EQUAL_INT(2000, cfg.servo_lock_us[0]);
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, 1.0f, cfg.gear_ratio[2]);
+
+    cfg_params_t def;
+    cfg_params_default(&def);
+    TEST_ASSERT_EQUAL_INT(def.servo_auto_sim, cfg.servo_auto_sim);
+    for (int i = 0; i < CFG_SERVO_AUTO_COUNT; i++) {
+        TEST_ASSERT_EQUAL_INT(def.servo_auto_invert[i], cfg.servo_auto_invert[i]);
+        TEST_ASSERT_EQUAL_INT(def.servo_auto_neutral_us[i], cfg.servo_auto_neutral_us[i]);
+    }
+}
+
 NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_defaults, "test_defaults", __LINE__);
     UnityDefaultTestRun(test_bounds, "test_bounds", __LINE__);
@@ -927,5 +1056,9 @@ NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_gate_bounds, "test_gate_bounds", __LINE__);
     UnityDefaultTestRun(test_pack_unpack_v7_roundtrip, "test_pack_unpack_v7_roundtrip", __LINE__);
     UnityDefaultTestRun(test_v6_blob_migrates_to_gate_defaults, "test_v6_blob_migrates_to_gate_defaults", __LINE__);
+    UnityDefaultTestRun(test_servo_auto_defaults, "test_servo_auto_defaults", __LINE__);
+    UnityDefaultTestRun(test_servo_auto_bounds, "test_servo_auto_bounds", __LINE__);
+    UnityDefaultTestRun(test_pack_unpack_v9_roundtrip, "test_pack_unpack_v9_roundtrip", __LINE__);
+    UnityDefaultTestRun(test_v8_blob_migrates_to_auto_defaults, "test_v8_blob_migrates_to_auto_defaults", __LINE__);
     UnityDefaultTestRun(test_pack_guards, "test_pack_guards", __LINE__);
 )

@@ -63,9 +63,12 @@ ctest --test-dir tests/native/build --output-on-failure
   httpd 只改配置数据、不碰执行器句柄；执行器在模拟与 LEDC 之间的切换也在这里做
   （`servo_act_select`），这样 LEDC 的初始化与寄存器写全落在单任务上下文，不用加锁。
 - **自控舵机 J10/J11（GPIO2/48）独立于策略链**：`app_main` 在最早期就把两个脚
-  钉低，配置加载后调 `servo_ledc_auto_init()` 出 50Hz 中位 1500µs（CHANNEL_4/5、
-  同 TIMER_1，避开相机 XCLK 的 TIMER_0/CH0）；将来 MPU6050 逻辑只用
-  `servo_ledc_auto_set_us()`，不要塞进 strategy/servo_act 的 ops 接口。
+  钉低；采样任务里 `servo_auto_step()` 按配置算目标（`servo_auto_neutral_us` 中立位、
+  `servo_auto_invert` 输出反转），执行器按 `servo_auto_sim` 在模拟模型与 LEDC 之间
+  二选一（惰性初始化、切换与寄存器写都在采样任务上下文；CHANNEL_4/5、同 TIMER_1，
+  避开相机 XCLK 的 TIMER_0/CH0）。状态走独立采集器 `TELEM_TYPE_SERVO_AUTO`，
+  块渲染在 `strategy_render`。将来 MPU6050 逻辑只改这一路的目标值，不要塞进
+  strategy/servo_act 的 ops 接口。
 - **遥控捕获（rc_capture）同理**：GPIO 配置与中断挂载在采样任务里惰性做
   （`rc_capture_select`），httpd 只改 `rc_sim` / `rc_sim_us` 这两个配置项。
 - **相机句柄只在 `cam_publish_task` 里碰**：`esp_camera_init/deinit/fb_get/fb_return`

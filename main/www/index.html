@@ -61,6 +61,10 @@
   .bar { position:relative; height:6px; background:#222; border-radius:3px; margin-top:6px; }
   .bar i { position:absolute; top:0; left:0; height:100%; background:#4fc3f7; border-radius:3px; }
   .bar u { position:absolute; top:-2px; width:2px; height:10px; background:#ffb74d; }
+  .bar-labels { display:flex; justify-content:space-between; font-size:10px; color:var(--dim); margin-top:2px; }
+  .trim-row { display:flex; align-items:center; gap:6px; }
+  .trim-row input[type=range] { flex:1; min-width:0; }
+  .trim-row button { padding:4px 10px; }
   .hint { font-size:11px; color:var(--dim); margin:6px 0 0; }
 
   /* ---- 画面回传 ---- */
@@ -196,6 +200,13 @@
     <div id="servos"></div>
     <p class="hint">锁定期间刻意不看轮速差——锁上之后两轮被强制同步，速差会被动作本身抹平。所以保持期走完先松开试探；
       试探窗口数的是「车轮动/停状态保持不变」的时长，中途状态翻转就重新计时。</p>
+  </div>
+
+  <div class="card" style="margin-top:12px">
+    <h2>自控舵机 <span class="note">(J10/J11 · GPIO2/48 · 指令 → 到达)</span> <span class="note" id="asrc">—</span></h2>
+    <div id="auto-servos"></div>
+    <p class="hint">进度条量程 1000–2000µs（50Hz 下占空比 5%–10%）。设置页可微调中立位、反转输出，
+      或切到模拟舵机模型观察「指令 → 到达」的移动过程。</p>
   </div>
 
   <div class="card" style="margin-top:12px">
@@ -343,6 +354,55 @@
     <div style="margin-top:10px"><button id="servo-apply">应用舵机配置</button></div>
   </div>
 
+  <div class="card" style="margin-top:12px" data-echo-group="auto">
+    <h2>自控舵机配置 <span class="note">(J10/J11 · GPIO2/48 · NVS 持久化)</span></h2>
+
+    <label style="display:block;margin-bottom:8px">
+      <input type="checkbox" id="auto-sim"> 模拟舵机模型
+      <span class="note">（取消勾选 = 由 LEDC 驱动 GPIO2/48 上的真实舵机）</span>
+    </label>
+
+    <div class="grid grid-2" style="margin-top:8px">
+      <div>
+        <div class="en"><b style="font-size:12px">自控 1</b>
+          <label><input type="checkbox" id="autoinv0"> 输出反转</label>
+        </div>
+        <div class="cfg-grid">
+          <div><label>中立位(µs)</label>
+            <input id="autoneu0" type="number" min="1000" max="2000" step="10" value="1500"></div>
+          <div style="grid-column:1/-1">
+            <label>微调 <b id="autoneu0v">1500</b> µs（步进 10）</label>
+            <div class="trim-row">
+              <button id="autodec0" type="button" aria-label="中立位减 10 微秒">−</button>
+              <input id="autosl0" type="range" min="1000" max="2000" step="10" value="1500">
+              <button id="autoinc0" type="button" aria-label="中立位加 10 微秒">+</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div>
+        <div class="en"><b style="font-size:12px">自控 2</b>
+          <label><input type="checkbox" id="autoinv1"> 输出反转</label>
+        </div>
+        <div class="cfg-grid">
+          <div><label>中立位(µs)</label>
+            <input id="autoneu1" type="number" min="1000" max="2000" step="10" value="1500"></div>
+          <div style="grid-column:1/-1">
+            <label>微调 <b id="autoneu1v">1500</b> µs（步进 10）</label>
+            <div class="trim-row">
+              <button id="autodec1" type="button" aria-label="中立位减 10 微秒">−</button>
+              <input id="autosl1" type="range" min="1000" max="2000" step="10" value="1500">
+              <button id="autoinc1" type="button" aria-label="中立位加 10 微秒">+</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <p class="hint">中立位就是这一路的输出脉宽（舵机停在中位）。反转对整个 500–2500µs 量程做镜像：
+      1500 不动，1000 ↔ 2000，用来适配左右镜像安装的舵机。改动点「应用」后立即生效并写 NVS。</p>
+    <div style="margin-top:10px"><button id="auto-apply">应用自控舵机配置</button></div>
+  </div>
+
   <div class="card" style="margin-top:12px" data-echo-group="rc">
     <h2>遥控模拟 <span class="note">(验证台注入三路 RC 脉宽)</span></h2>
     <label style="display:block;margin-bottom:8px">
@@ -465,9 +525,11 @@
 
 <script>
 "use strict";
-const WHEEL = 4, SERVO = 2, RC_CH = 3, WS_URL = "ws://" + location.host + "/ws", API = "/api/status";
+const WHEEL = 4, SERVO = 2, AUTO_SERVO = 2, RC_CH = 3, WS_URL = "ws://" + location.host + "/ws", API = "/api/status";
 const wheelNames = ["左前", "右前", "左后", "右后"];
 const servoNames = ["前差速", "后差速"];
+const autoServoNames = ["自控 1", "自控 2"];
+const AUTO_SERVO_MIN_US = 1000, AUTO_SERVO_MAX_US = 2000;
 const rcNames = ["模式通道", "前差速通道", "后差速通道"];
 /* 报的是"实际在跑的捕获源"：配置要真捕获但初始化失败时会显示成最后一条，
  * 那是必须让人看见的不一致，标红而不是悄悄显示成模拟 */
@@ -484,7 +546,7 @@ const DETENT_TOL_US = 20;
 let ws = null, reconnect = 0, lastFrame = null, activeTab = "monitor";
 const hist = { t: [], rpm: [[], [], [], []] };
 /* 用户正在编辑的卡片组：回显先跳过，免得 100ms 一帧把输入踩掉 */
-const dirty = { cfg: false, sim: false, servo: false, rc: false, cam: false };
+const dirty = { cfg: false, sim: false, servo: false, auto: false, rc: false, cam: false };
 
 /* 画面回传运行时状态。camStreaming 只是本地缓存，是否真的还有流以
  * 服务端 sys.cam.streaming 为准；本地只用来避免重复设置 <img src>。 */
@@ -583,6 +645,42 @@ function buildPanels() {
     sl.addEventListener("input", () => { out.textContent = sl.value; });
   }
 
+  const abox = $("auto-servos");
+  for (let i = 0; i < AUTO_SERVO; i++) {
+    const d = document.createElement("div");
+    d.className = "servo-row";
+    d.innerHTML = `
+      <div class="servo-head">
+        <b>${autoServoNames[i]}</b>
+        <span class="badge idle" id="aphase${i}">—</span>
+        <span class="note" id="aout${i}"></span>
+        <span class="reached" id="areached${i}"></span>
+      </div>
+      <div class="servo-val">
+        <span>指令</span><b id="atgt${i}">—</b>
+        <span>到达</span><b id="acur${i}">—</b>
+        <span>占空比</span><b id="aduty${i}">—</b>
+        <span>中立位</span><b id="aneu${i}">—</b>
+      </div>
+      <div class="bar"><i id="abar${i}" style="width:0"></i><u id="atik${i}" style="left:0"></u></div>
+      <div class="bar-labels"><span>${AUTO_SERVO_MIN_US}µs</span><span>${AUTO_SERVO_MAX_US}µs</span></div>`;
+    abox.appendChild(d);
+  }
+  /* 中立位三件套联动：数字框、滑杆、±10 步进按钮永远显示同一个值 */
+  for (let i = 0; i < AUTO_SERVO; i++) {
+    const num = $("autoneu" + i), sl = $("autosl" + i), out = $("autoneu" + i + "v");
+    const setVal = v => {
+      const n = Math.max(AUTO_SERVO_MIN_US, Math.min(AUTO_SERVO_MAX_US,
+        Math.round(v / 10) * 10));
+      num.value = n; sl.value = n; out.textContent = n;
+    };
+    num.addEventListener("input", () => { out.textContent = num.value; });
+    num.addEventListener("change", () => setVal(parseInt(num.value, 10) || 1500));
+    sl.addEventListener("input", () => { num.value = sl.value; out.textContent = sl.value; });
+    $("autodec" + i).onclick = () => setVal((parseInt(num.value, 10) || 1500) - 10);
+    $("autoinc" + i).onclick = () => setVal((parseInt(num.value, 10) || 1500) + 10);
+  }
+
   const rc = $("rc-chans");
   for (let i = 0; i < RC_CH; i++) {
     const d = document.createElement("div");
@@ -668,6 +766,7 @@ function echoChk(el, v) {
 function applyFrame(f) {
   const wheels = f.collectors && f.collectors.find(c => c.type === "wheel_speed");
   const servo = f.collectors && f.collectors.find(c => c.type === "servo");
+  const autoServo = f.collectors && f.collectors.find(c => c.type === "servo_auto");
   const rc = f.collectors && f.collectors.find(c => c.type === "rc");
 
   if (wheels) $("src").textContent = (wheels.src === "sim") ? "模拟" : "PCNT 霍尔";
@@ -685,6 +784,7 @@ function applyFrame(f) {
 
   if (wheels) renderWheels(wheels);
   if (servo) renderServo(servo);
+  if (autoServo) renderAutoServo(autoServo);
   if (rc) renderRc(rc);
 
   if (wheels) {
@@ -779,6 +879,55 @@ function renderServo(sv) {
     $("sratio" + i).textContent = fmt(s.ratio * 100, 0) + "%";
     $("sbar" + i).style.width = Math.max(0, Math.min(100, (s.cur_us - lo) / span * 100)) + "%";
     $("stick" + i).style.left = Math.max(0, Math.min(100, (s.target_us - lo) / span * 100)) + "%";
+  });
+}
+
+/* 自控舵机：只有中立位一个落点，进度条两端固定 1000/2000，不随配置伸缩——
+ * 这样两路的条子在页面上是同一刻度，能直接横向比较。 */
+function renderAutoServo(av) {
+  const sim = !!av.sim;
+  const chs = av.ch || [];
+  if (!dirty.auto) {
+    echoChk($("auto-sim"), sim);
+    chs.forEach((c, i) => {
+      const num = $("autoneu" + i), sl = $("autosl" + i);
+      if (document.activeElement !== num) num.value = c.neutral_us;
+      if (document.activeElement !== sl) sl.value = c.neutral_us;
+      $("autoneu" + i + "v").textContent = c.neutral_us;
+      echoChk($("autoinv" + i), c.invert);
+    });
+  }
+
+  /* src 报"实际在跑哪个执行器"：配置选了 LEDC 但初始化失败时报 none，
+   * 这种不一致必须让人一眼看见。 */
+  const src = $("asrc");
+  if (sim) {
+    src.textContent = "实际输出：模拟模型";
+    src.className = "note";
+  } else if (av.src === "ledc") {
+    src.textContent = "实际输出：LEDC GPIO2/48";
+    src.className = "note";
+  } else {
+    src.textContent = "LEDC 未起来，J10/J11 无输出（看串口日志）";
+    src.className = "slip";
+  }
+
+  chs.forEach((c, i) => {
+    const cur = Number(c.cur_us);
+    const span = AUTO_SERVO_MAX_US - AUTO_SERVO_MIN_US;
+    const pct = v => Math.max(0, Math.min(100,
+      (v - AUTO_SERVO_MIN_US) / span * 100));
+    $("aphase" + i).textContent = c.invert ? "反转" : "正向";
+    $("aphase" + i).className = "badge " + (c.invert ? "manual" : "idle");
+    $("aout" + i).textContent = sim ? "模拟模型" : "LEDC";
+    $("areached" + i).textContent = c.reached ? "✓ 已到位" : "";
+    $("atgt" + i).textContent = c.target_us + "µs";
+    $("acur" + i).textContent = fmt(cur, 0) + "µs";
+    /* 50Hz 周期 20000µs：占空比 = 脉宽 / 20000 */
+    $("aduty" + i).textContent = fmt(cur / 200, 1) + "%";
+    $("aneu" + i).textContent = c.neutral_us + "µs";
+    $("abar" + i).style.width = pct(cur) + "%";
+    $("atik" + i).style.left = pct(c.target_us) + "%";
   });
 }
 
@@ -2148,6 +2297,16 @@ function applyServoCfg() {
   dirty.servo = false;
 }
 
+function applyAutoCfg() {
+  send({
+    type: "set_cfg",
+    servo_auto_sim: $("auto-sim").checked,
+    servo_auto_invert: [0, 1].map(i => $("autoinv" + i).checked),
+    servo_auto_neutral_us: [0, 1].map(i => parseInt($("autoneu" + i).value, 10)),
+  });
+  dirty.auto = false;
+}
+
 function applyRcSim() {
   send({
     type: "set_cfg",
@@ -2168,6 +2327,7 @@ window.addEventListener("DOMContentLoaded", () => {
   $("cfg-apply").onclick = applyCfg;
   $("sim-apply").onclick = applySim;
   $("servo-apply").onclick = applyServoCfg;
+  $("auto-apply").onclick = applyAutoCfg;
   $("rc-apply").onclick = applyRcSim;
   $("cam-apply").onclick = applyCamCfg;
   $("reset-counts").onclick = () => send({ type: "reset_counts" });

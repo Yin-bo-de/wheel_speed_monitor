@@ -46,6 +46,14 @@ void cfg_params_default(cfg_params_t *cfg)
     cfg->manual_gate_enable = true;
     cfg->servo_sim_speed_us_s = 3000;
 
+    /* 自控舵机默认走 LEDC：上电就把两路真实脉宽送到 J10/J11，示波器一夹就能
+     * 验证接口通没通；要验证模型输出再勾模拟。中立位取 1500，不反转。 */
+    cfg->servo_auto_sim = false;
+    for (int i = 0; i < CFG_SERVO_AUTO_COUNT; i++) {
+        cfg->servo_auto_invert[i] = false;
+        cfg->servo_auto_neutral_us[i] = 1500;
+    }
+
     cfg->rc_sim = false;
     /* 模式通道给 1000（自动区）：打开遥控模拟时不该平白把差速锁从自动改成手动，
      * 想让遥控接管就自己把滑杆推过 1500 */
@@ -196,6 +204,14 @@ esp_err_t cfg_params_validate(const cfg_params_t *cfg, const char *field)
         for (int i = 0; i < CFG_WHEEL_COUNT; i++) {
             if (cfg->gear_ratio[i] < CFG_GEAR_RATIO_MIN ||
                 cfg->gear_ratio[i] > CFG_GEAR_RATIO_MAX) {
+                return ESP_ERR_INVALID_ARG;
+            }
+        }
+    } else if (strcmp(field, "servo_auto_neutral_us") == 0) {
+        /* 与差速舵机同款逐元素判边界：一路填错不掩盖另一路的合法值 */
+        for (int i = 0; i < CFG_SERVO_AUTO_COUNT; i++) {
+            if (cfg->servo_auto_neutral_us[i] < CFG_SERVO_AUTO_US_MIN ||
+                cfg->servo_auto_neutral_us[i] > CFG_SERVO_AUTO_US_MAX) {
                 return ESP_ERR_INVALID_ARG;
             }
         }
@@ -433,6 +449,41 @@ static void unpack_v8_segment(const uint8_t *buf, cfg_params_t *out)
     memcpy(out->gear_ratio, buf + 112, sizeof(out->gear_ratio));
 }
 
+/* ---- v9 段（128..135）：两路自控舵机 ----
+ * 追加在 v8 段之后，旧段偏移一个字节都不动：旧固件写的 blob 照常解出，
+ * 自控舵机取默认（LEDC、不反转、中立位 1500），升级不改变上电行为。 */
+
+static void pack_v9_segment(const cfg_params_t *cfg, uint8_t *buf)
+{
+    uint16_t neutral[CFG_SERVO_AUTO_COUNT];
+    uint8_t inv = 0;
+    for (int i = 0; i < CFG_SERVO_AUTO_COUNT; i++) {
+        neutral[i] = (uint16_t)cfg->servo_auto_neutral_us[i];
+        if (cfg->servo_auto_invert[i]) {
+            inv |= (uint8_t)(1 << i);
+        }
+    }
+    buf[128] = cfg->servo_auto_sim ? 1 : 0;
+    buf[129] = inv;
+    /* 130..131 保留 */
+    memcpy(buf + 132, neutral, sizeof(neutral));
+}
+
+static void unpack_v9_segment(const uint8_t *buf, cfg_params_t *out)
+{
+    uint16_t neutral[CFG_SERVO_AUTO_COUNT] = {0};
+
+    out->servo_auto_sim = buf[128] != 0;
+    uint8_t inv = buf[129];
+    for (int i = 0; i < CFG_SERVO_AUTO_COUNT; i++) {
+        out->servo_auto_invert[i] = ((inv >> i) & 1) != 0;
+    }
+    memcpy(neutral, buf + 132, sizeof(neutral));
+    for (int i = 0; i < CFG_SERVO_AUTO_COUNT; i++) {
+        out->servo_auto_neutral_us[i] = neutral[i];
+    }
+}
+
 esp_err_t cfg_params_pack(const cfg_params_t *cfg, uint8_t *buf, size_t len)
 {
     if (cfg == NULL || buf == NULL || len < CFG_PARAMS_BLOB_SIZE) {
@@ -446,6 +497,7 @@ esp_err_t cfg_params_pack(const cfg_params_t *cfg, uint8_t *buf, size_t len)
     pack_v6_segment(cfg, buf);
     pack_v7_segment(cfg, buf);
     pack_v8_segment(cfg, buf);
+    pack_v9_segment(cfg, buf);
     return ESP_OK;
 }
 
@@ -524,6 +576,19 @@ esp_err_t cfg_params_unpack(const uint8_t *buf, size_t len, cfg_params_t *out)
         unpack_v7_segment(buf, out);
         return ESP_OK; /* 齿轮比保持默认；上层随后回写 v8 */
     }
+    if (buf[0] == CFG_PARAMS_BLOB_VERSION_8) {
+        if (len < CFG_PARAMS_BLOB_SIZE_V8) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        unpack_v1_segment(buf, out);
+        unpack_v3_segment(buf, out);
+        unpack_v4_segment(buf, out);
+        unpack_v5_segment(buf, out);
+        unpack_v6_segment(buf, out);
+        unpack_v7_segment(buf, out);
+        unpack_v8_segment(buf, out);
+        return ESP_OK; /* 自控舵机保持默认；上层随后回写 v9 */
+    }
     if (buf[0] == CFG_PARAMS_BLOB_VERSION) {
         if (len < CFG_PARAMS_BLOB_SIZE) {
             return ESP_ERR_INVALID_ARG;
@@ -535,6 +600,7 @@ esp_err_t cfg_params_unpack(const uint8_t *buf, size_t len, cfg_params_t *out)
         unpack_v6_segment(buf, out);
         unpack_v7_segment(buf, out);
         unpack_v8_segment(buf, out);
+        unpack_v9_segment(buf, out);
         return ESP_OK;
     }
     return ESP_ERR_INVALID_VERSION;

@@ -364,6 +364,15 @@ static esp_err_t handle_set_cfg(const char *payload)
         changed = true;
     }
 
+    /* ---- v9：两路自控舵机（J10/J11） ---- */
+    if ((j = cJSON_GetObjectItemCaseSensitive(root, "servo_auto_sim")) != NULL &&
+        cJSON_IsBool(j)) {
+        next.servo_auto_sim = cJSON_IsTrue(j);
+        changed = true;
+    }
+    TRY_BOOLS("servo_auto_invert", servo_auto_invert, CFG_SERVO_AUTO_COUNT);
+    TRY_U32_ARRAY("servo_auto_neutral_us", servo_auto_neutral_us, CFG_SERVO_AUTO_COUNT);
+
     /* ---- v4：遥控输入（验证台注入三路模拟脉宽） ---- */
     if ((j = cJSON_GetObjectItemCaseSensitive(root, "rc_sim")) != NULL && cJSON_IsBool(j)) {
         next.rc_sim = cJSON_IsTrue(j);
