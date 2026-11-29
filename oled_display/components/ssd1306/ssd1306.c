@@ -11,8 +11,10 @@
 
 static const char *TAG = "ssd1306";
 
-/* 引脚选型见 i2c_bus.h：SCL=GPIO6、SDA=GPIO7，与 QMC5883P 共总线。 */
-#define SSD1306_ADDR 0x3C
+/* 引脚选型见 i2c_bus.h：SCL=GPIO6、SDA=GPIO7，与 QMC5883P 共总线。
+ * 同款模组的 SA0 拉高时地址是 0x3D，两个都探一遍，省得换了批次改代码。 */
+#define SSD1306_ADDR     0x3C
+#define SSD1306_ADDR_ALT 0x3D
 
 static i2c_master_dev_handle_t s_dev;
 static bool s_inited;
@@ -40,9 +42,23 @@ esp_err_t ssd1306_init(void)
         return ESP_ERR_INVALID_STATE;
     }
 
+    /* 先探地址再建设备：地址不应答时底层只会回 INVALID_STATE，看不出是线没接
+     * 还是地址不对，这里直接把两种可能都写成日志。 */
+    uint16_t addr = SSD1306_ADDR;
+    if (i2c_master_probe(bus, addr, 100) != ESP_OK) {
+        addr = SSD1306_ADDR_ALT;
+        if (i2c_master_probe(bus, addr, 100) != ESP_OK) {
+            ESP_LOGE(TAG, "no OLED ack at 0x%02X/0x%02X: check 3V3/GND, "
+                     "SCL=GPIO%d vs SDA=GPIO%d, module SA0",
+                     SSD1306_ADDR, SSD1306_ADDR_ALT,
+                     I2C_BUS_SCL_GPIO, I2C_BUS_SDA_GPIO);
+            return ESP_ERR_NOT_FOUND;
+        }
+    }
+
     i2c_device_config_t dev_cfg = {
         .dev_addr_length = I2C_ADDR_BIT_LEN_7,
-        .device_address = SSD1306_ADDR,
+        .device_address = addr,
         .scl_speed_hz = 400000,
     };
     ESP_RETURN_ON_ERROR(i2c_master_bus_add_device(bus, &dev_cfg, &s_dev),
@@ -75,7 +91,7 @@ esp_err_t ssd1306_init(void)
     }
     s_inited = true;
     ESP_LOGI(TAG, "SSD1306 ready SCL=%d SDA=%d addr=0x%02X",
-             I2C_BUS_SCL_GPIO, I2C_BUS_SDA_GPIO, SSD1306_ADDR);
+             I2C_BUS_SCL_GPIO, I2C_BUS_SDA_GPIO, addr);
     return ESP_OK;
 }
 

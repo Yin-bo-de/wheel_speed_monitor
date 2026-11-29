@@ -5,6 +5,7 @@
  * 内容分区（需求方案「显示规格」）：
  * - 主信息：车速大字，一眼可读；
  * - 状态区：模式 + 前/后差速四态，小字不抢主信息；
+ * - 传感器故障：底部补一行 IMU FAULT，其余分区照常；
  * - 异常态：清屏只留断开标记；
  * - 开机小页面：IP / 版本 / 配置摘要，供查地址用。 */
 #ifndef UI_RENDER_H
@@ -31,6 +32,9 @@ typedef struct {
     uint16_t diff_target_us[TELEM_DIFF_COUNT];
     uint16_t diff_unlock_us[TELEM_DIFF_COUNT];
     uint16_t diff_lock_us[TELEM_DIFF_COUNT];
+    /* 姿态传感器（MPU6050/QMC5883P）不在线或读取故障：底部加一行提示，
+     * 车速与差速区照常显示，不受影响 */
+    bool imu_fault;
 } ui_view_t;
 
 typedef struct {

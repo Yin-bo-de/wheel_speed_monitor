@@ -178,6 +178,21 @@ static void test_manual_pending_sync_wins(void)
     TEST_ASSERT_TRUE(memcmp(fb_lock, fb_idle, UI_FB_SIZE) != 0);
 }
 
+/* 传感器故障只在底部补一行提示，车速与差速区逐字节不变 */
+static void test_main_imu_fault_banner(void)
+{
+    static uint8_t fb_ok[UI_FB_SIZE], fb_fault[UI_FB_SIZE];
+    ui_view_t v = view_ok();
+    ui_render_main(&v, fb_ok);
+    TEST_ASSERT_EQUAL_INT(0, count_pixels(fb_ok, 0, 56, 127, 63));
+
+    v.imu_fault = true;
+    ui_render_main(&v, fb_fault);
+    TEST_ASSERT_TRUE(count_pixels(fb_fault, 0, 56, 127, 63) > 5);
+    /* 前 56 行（7 个 page）与无故障时完全一致 */
+    TEST_ASSERT_EQUAL_MEMORY(fb_ok, fb_fault, 7 * UI_FB_W);
+}
+
 NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_main_layout, "test_main_layout", __LINE__);
     UnityDefaultTestRun(test_main_no_speed_shows_dash, "test_main_no_speed_shows_dash", __LINE__);
@@ -186,4 +201,5 @@ NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_pixel_bounds, "test_pixel_bounds", __LINE__);
     UnityDefaultTestRun(test_manual_lock_cmd_shows_lock, "test_manual_lock_cmd_shows_lock", __LINE__);
     UnityDefaultTestRun(test_manual_pending_sync_wins, "test_manual_pending_sync_wins", __LINE__);
+    UnityDefaultTestRun(test_main_imu_fault_banner, "test_main_imu_fault_banner", __LINE__);
 )

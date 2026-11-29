@@ -248,6 +248,11 @@ void ui_render_main(const ui_view_t *v, uint8_t fb[UI_FB_SIZE])
     draw_text(fb, 0, 38, line);
     snprintf(line, sizeof(line), "R: %s", phase_label(v, 1));
     draw_text(fb, 0, 48, line);
+
+    /* 传感器故障另起一行，不动上面的车速和差速布局 */
+    if (v->imu_fault) {
+        draw_text(fb, 0, 56, "IMU FAULT");
+    }
 }
 
 void ui_render_disconnected(uint8_t fb[UI_FB_SIZE])

@@ -90,6 +90,10 @@ static void display_task(void *arg)
                 v.mode_valid = st.view.has_mode;
                 v.mode_auto = st.view.mode_auto;
                 v.has_servo_cmd = st.view.has_servo_cmd;
+                /* 姿态传感器掉线/读取失败只提示一行，不挡车速与差速显示 */
+                attitude_snapshot_t as;
+                attitude_link_snapshot(&as);
+                v.imu_fault = !as.sensor_ok;
                 for (int i = 0; i < TELEM_DIFF_COUNT; i++) {
                     v.phase[i] = st.view.phase[i];
                     v.phase_en[i] = st.view.phase_en[i];
@@ -122,7 +126,11 @@ void app_main(void)
              s_cfg.server_uri[0] ? s_cfg.server_uri : "(auto: gw)",
              (double)dev_cfg_diam_mm(&s_cfg), (unsigned)s_cfg.disconnect_ms);
 
-    ESP_ERROR_CHECK(ssd1306_init());
+    /* 屏不在线不该拖垮整机：WiFi/控制页/姿态照常跑，只是不刷屏 */
+    bool display_ok = (ssd1306_init() == ESP_OK);
+    if (!display_ok) {
+        ESP_LOGE(TAG, "OLED init failed, running headless");
+    }
     ESP_ERROR_CHECK(net_wifi_start(&s_cfg));
     ESP_ERROR_CHECK(http_portal_start(&s_cfg));
     ESP_ERROR_CHECK(feed_ws_start(&s_cfg));
@@ -130,8 +138,8 @@ void app_main(void)
     ESP_ERROR_CHECK(attitude_link_start());
 
     /* 显示任务：周期刷屏 + 断开判定 */
-    if (xTaskCreate(display_task, "disp", 4096, NULL, 4, NULL) != pdPASS) {
+    if (display_ok &&
+        xTaskCreate(display_task, "disp", 4096, NULL, 4, NULL) != pdPASS) {
         ESP_LOGE(TAG, "display task create failed");
-        abort();
     }
 }
