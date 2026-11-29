@@ -4,6 +4,7 @@
 #include <string.h>
 #include "unity.h"
 #include "unity_runner.h"
+#include "sim_source.h"
 #include "wheel_speed_collector.h"
 
 void setUp(void) {}
@@ -604,6 +605,43 @@ static void test_low_rpm_stall_recovery(void)
     TEST_ASSERT_FALSE(st.math.has_sample);
 }
 
+/* 18. 模拟源整链稳态：405 RPM、齿轮比 2（脉冲侧 810 RPM，周期 74074µs 不是
+ * 50ms 的整数分频）。连续 60s 显示值必须在目标 ±2% 内；模拟源按窗口对齐
+ * 落脉冲时实测在 348~553 之间跳，等于直接污染打滑判定的输入。 */
+static void test_sim_chain_display_steady(void)
+{
+    fresh();
+    cfg.magnets = 1;
+    cfg.gear_ratio = 2.0f;
+    cfg.alpha = 0.3f;
+
+    sim_source_t sim;
+    sim_source_init(&sim);
+
+    float min_rpm = 1e9f;
+    float max_rpm = -1e9f;
+    for (int i = 0; i < 1200; i++) {
+        const uint32_t now = (uint32_t)i * 50u;
+        sim_source_set_target_rpm(&sim, 0, 405.0f * cfg.gear_ratio);
+        sim_source_step(&sim, 50);
+        const uint32_t period = sim_source_period_us(&sim, 0);
+        if (period > 0) {
+            (void)wheel_chan_sample_period(&st, &cfg, period, now);
+        }
+        (void)wheel_chan_sample(&st, &cfg, sim_source_counter(&sim, 0), now);
+        if (i >= 1000) { /* 尾段 10s 统计 */
+            if (st.math.rpm_ema < min_rpm) {
+                min_rpm = st.math.rpm_ema;
+            }
+            if (st.math.rpm_ema > max_rpm) {
+                max_rpm = st.math.rpm_ema;
+            }
+        }
+    }
+    TEST_ASSERT_FLOAT_WITHIN(405.0f * 0.02f, 405.0f, min_rpm);
+    TEST_ASSERT_FLOAT_WITHIN(405.0f * 0.02f, 405.0f, max_rpm);
+}
+
 NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_normal_increment, "test_normal_increment", __LINE__);
     UnityDefaultTestRun(test_wraparound, "test_wraparound", __LINE__);
@@ -637,4 +675,5 @@ NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_consumed_partner_repeat_poll_ignored, "test_consumed_partner_repeat_poll_ignored", __LINE__);
     UnityDefaultTestRun(test_garbage_first_sample_not_displayed, "test_garbage_first_sample_not_displayed", __LINE__);
     UnityDefaultTestRun(test_low_rpm_stall_recovery, "test_low_rpm_stall_recovery", __LINE__);
+    UnityDefaultTestRun(test_sim_chain_display_steady, "test_sim_chain_display_steady", __LINE__);
 )

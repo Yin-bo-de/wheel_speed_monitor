@@ -1,10 +1,11 @@
 /*
  * sim_source：模拟数据源，纯 C 无 IDF 依赖。
  * 与 PCNT 源同构——外部只读单调计数器（uint16，自然回绕），使模拟数据
- * 走与真实霍尔完全相同的采集计算链。误差累积取整保证长时间平均频率
- * 精确等于目标频度，切换目标时不清累积器（只做钳位），无漂移。
- * 另提供脉冲间隔（微秒），由虚拟时间跨窗口累计，低速（1 RPS 级）
- * 也如实反映周期，供间隔法测频使用。
+ * 走与真实霍尔完全相同的采集计算链。
+ * 脉冲时刻按连续虚拟时间排布（下一脉冲 = 上一脉冲 + 目标周期），不按
+ * 采样窗口对齐，所以分数转速（如 405 RPM = 148148µs）的间隔不会被量化
+ * 成 50ms 的整数分频；长时间平均频率精确等于目标。
+ * 另提供脉冲间隔（微秒），低速（1 RPS 级）跨多窗口也如实反映真实周期。
  */
 #ifndef SIM_SOURCE_H
 #define SIM_SOURCE_H
@@ -20,7 +21,8 @@ extern "C" {
 
 typedef struct {
     float target_rpm[SIM_SOURCE_CHANNELS]; /* 每通道目标转速（转/分） */
-    double acc[SIM_SOURCE_CHANNELS];       /* 误差累积器（脉冲当量） */
+    double period_us[SIM_SOURCE_CHANNELS]; /* 目标脉冲间隔（微秒），0 = 停转 */
+    double to_next_us[SIM_SOURCE_CHANNELS];/* 距下一个脉冲的虚拟时间（微秒） */
     uint16_t counter[SIM_SOURCE_CHANNELS]; /* 模拟单调计数器，回绕即 16 位翻转 */
     uint32_t vtime_us;                       /* 虚拟时间（微秒），每次 step 递增 */
     uint32_t last_pulse_vtime[SIM_SOURCE_CHANNELS]; /* 上次脉冲的虚拟时刻 */
@@ -28,17 +30,20 @@ typedef struct {
     bool has_pulse[SIM_SOURCE_CHANNELS];             /* 是否曾 emit 过脉冲 */
 } sim_source_t;
 
-/* 目标 RPM 设 0 即停转（增量恒 0，无除零）。 */
+/* 目标 RPM 设 0 即停转（不再排期，间隔过期后读数为 0）。 */
 void sim_source_init(sim_source_t *src);
 
+/*
+ * 设目标转速（脉冲侧，磁铁每转 1 的假设）。重复下发同一目标不做排期变更。
+ * 变速时下一个间隔从上一个脉冲起算（= 新周期）；若该时刻已过，则从当前
+ * 时刻重新等一个周期，不补发脉冲串。
+ */
 void sim_source_set_target_rpm(sim_source_t *src, uint8_t ch, float rpm);
 
 /*
- * 推进一个窗口：把每通道累积误差折算为整数脉冲增量加进 counter。
- * window_ms 是窗口时长（毫秒），rpm 与 磁铁每转 1 的假设一致：
- * 增量 = rpm / 60 * (window_ms / 1000)。
- * 若本窗口有脉冲 emit，按"上次脉冲到当前窗口末尾"的跨度折算间隔，
- * 保证低速跨多窗口才出一个脉冲时仍如实反映真实周期。
+ * 推进一个窗口：虚拟时间前进 window_ms，把本窗口内到期的脉冲全部计入 counter。
+ * 脉冲落点由虚拟时间精确给出，window_ms 只决定"多久清一次账"，
+ * 不参与间隔计算。
  */
 void sim_source_step(sim_source_t *src, uint32_t window_ms);
 
