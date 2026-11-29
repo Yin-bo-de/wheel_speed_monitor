@@ -13,6 +13,9 @@ CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 # app_main 里串行做 NVS/WiFi/OLED/HTTP 初始化，栈给足
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=6144
 
-# httpd 端点：页面 1 + 配置 2 + OTA 3 = 6 个，默认 8 个槽位够用，
-# 显式钉住避免 IDF 默认值漂移
-CONFIG_HTTPD_MAX_URI_HANDLERS=8
+# httpd 端点：页面 1 + 配置 2 + OTA 3 + 姿态 2 = 8 个；
+# 代码里显式设 12 留余量，这里同步钉住避免 IDF 默认值漂移
+CONFIG_HTTPD_MAX_URI_HANDLERS=12
+
+# 业务配置（WiFi/轮径/断开阈值/姿态源/磁力计融合）不放 Kconfig，
+# 统一在 components/app_cfg/include/app_cfg.h 里改，改完直接 build。

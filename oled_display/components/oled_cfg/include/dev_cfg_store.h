@@ -5,7 +5,7 @@
 
 #include "dev_cfg.h"
 
-/* 默认值 + NVS 覆盖。首次烧录（NVS 无 ssid）用 Kconfig 的默认 WiFi 凭据。 */
+/* 默认值 + NVS 覆盖。首次烧录（NVS 无 ssid）用 app_cfg.h 的默认 WiFi 凭据。 */
 esp_err_t dev_cfg_store_load(dev_cfg_t *c);
 
 esp_err_t dev_cfg_store_save(const dev_cfg_t *c);

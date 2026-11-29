@@ -1,10 +1,10 @@
+# 应用层：启动、HTTP 配置/姿态 API、OTA 页面与页面资源。
+# 可复用的驱动/协议/逻辑都放在 components/，与车端 main 的组织方式一致。
 idf_component_register(
-    SRCS "oled_main.c" "dev_cfg.c" "dev_cfg_store.c" "speed_calc.c"
-         "ui_render.c" "ssd1306.c" "net_wifi.c" "feed_ws.c"
-         "http_portal.c" "ota_portal.c"
+    SRCS "oled_main.c" "http_portal.c" "ota_portal.c"
     INCLUDE_DIRS "."
-    EMBED_FILES "page.html"
-    REQUIRES nvs_flash esp_wifi esp_netif esp_event esp_http_server json
-              app_update esp_partition esp_driver_i2c esp_driver_gpio esp_timer
-              telem_frame espressif__esp_websocket_client
+    EMBED_FILES "www/index.html"
+    REQUIRES nvs_flash esp_wifi esp_http_server json
+              app_update esp_partition
+              oled_cfg oled_ui ssd1306 net_link attitude
 )

@@ -1,38 +1,43 @@
 /* dev_cfg_store 实现：见头文件注释。 */
 #include "dev_cfg_store.h"
 
+#include <stdio.h>
 #include <string.h>
 
+#include "app_cfg.h"
 #include "esp_check.h"
 #include "esp_log.h"
 #include "nvs.h"
 #include "nvs_flash.h"
-#include "sdkconfig.h"
 
 static const char *TAG = "devcfg";
 static const char *NS = "oledcfg";
+
+/* 编译期默认值集中在 app_cfg.h；NVS 里存过配置后仍以 NVS 为准 */
+static void apply_defaults(dev_cfg_t *c)
+{
+    dev_cfg_defaults(c);
+    c->diam_x10 = APP_CFG_DIAM_X10;
+    c->disconnect_ms = APP_CFG_DISCONNECT_MS;
+    snprintf(c->wifi_ssid, sizeof(c->wifi_ssid), "%s", APP_CFG_WIFI_SSID);
+    snprintf(c->wifi_pass, sizeof(c->wifi_pass), "%s", APP_CFG_WIFI_PASS);
+}
 
 esp_err_t dev_cfg_store_load(dev_cfg_t *c)
 {
     if (c == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
-    dev_cfg_defaults(c);
+    apply_defaults(c);
 
     nvs_handle_t h;
     esp_err_t e = nvs_open(NS, NVS_READONLY, &h);
     if (e == ESP_OK) {
+        /* 读不到就用上面已填好的默认值，长度参数会被带回实际长度 */
         size_t len = sizeof(c->wifi_ssid);
-        if (nvs_get_str(h, "ssid", c->wifi_ssid, &len) != ESP_OK) {
-            /* NVS 没存过 = 首次烧录：用编译期默认凭据 */
-            snprintf(c->wifi_ssid, sizeof(c->wifi_ssid), "%s",
-                     CONFIG_OLED_WIFI_SSID);
-        }
+        (void)nvs_get_str(h, "ssid", c->wifi_ssid, &len);
         len = sizeof(c->wifi_pass);
-        if (nvs_get_str(h, "pass", c->wifi_pass, &len) != ESP_OK) {
-            snprintf(c->wifi_pass, sizeof(c->wifi_pass), "%s",
-                     CONFIG_OLED_WIFI_PASS);
-        }
+        (void)nvs_get_str(h, "pass", c->wifi_pass, &len);
         len = sizeof(c->server_uri);
         if (nvs_get_str(h, "uri", c->server_uri, &len) != ESP_OK) {
             c->server_uri[0] = '\0'; /* 空 = 自动取网关 */
@@ -40,21 +45,12 @@ esp_err_t dev_cfg_store_load(dev_cfg_t *c)
         (void)nvs_get_u32(h, "diam_x10", &c->diam_x10);
         (void)nvs_get_u32(h, "disc_ms", &c->disconnect_ms);
         nvs_close(h);
-    } else {
-        snprintf(c->wifi_ssid, sizeof(c->wifi_ssid), "%s",
-                 CONFIG_OLED_WIFI_SSID);
-        snprintf(c->wifi_pass, sizeof(c->wifi_pass), "%s",
-                 CONFIG_OLED_WIFI_PASS);
     }
 
     /* NVS 里的值也可能是旧版本写坏的：校验兜底，坏值回落默认 */
     if (dev_cfg_validate(c) != ESP_OK) {
         ESP_LOGW(TAG, "NVS 配置不合法，回落默认值");
-        dev_cfg_defaults(c);
-        snprintf(c->wifi_ssid, sizeof(c->wifi_ssid), "%s",
-                 CONFIG_OLED_WIFI_SSID);
-        snprintf(c->wifi_pass, sizeof(c->wifi_pass), "%s",
-                 CONFIG_OLED_WIFI_PASS);
+        apply_defaults(c);
     }
     return ESP_OK;
 }

@@ -84,8 +84,17 @@ extern "C" {
  * 2/48 是这块开发板上仅剩的两根能用的脚：2 原为板载 LED、48 原为 WS2812。
  * 牺牲它们换两路舵机输出——灯效乱闪无害，而 45/46/0/3 是上电敏感脚、
  * 35~37 是 PSRAM、19/20 是 USB，都不能动（见 CLAUDE.md 引脚表）。 */
-#define WHEEL_SERVO_GPIO_AUTO1 2  /* 自控舵机 1（J10） */
-#define WHEEL_SERVO_GPIO_AUTO2 48 /* 自控舵机 2（J11） */
+#define WHEEL_SERVO_GPIO_AUTO1 2  /* 自控舵机 1（J10，左右旋转） */
+#define WHEEL_SERVO_GPIO_AUTO2 48 /* 自控舵机 2（J11，前后倾斜） */
+
+/* 二期姿态控制：C3 的 QMC5883P 以开机/校准姿态为零点，角度经 WS 上行。
+ * 车端只做角度 → 脉宽的线性映射：±MAX_DEG 对应中立位 ±TRAVEL_US。
+ * 灵敏度想改就改这两个常量（S3 侧重编译），不占 NVS 字段。 */
+#define WHEEL_SERVO_AUTO_MAX_DEG 30.0f
+#define WHEEL_SERVO_AUTO_TRAVEL_US 400
+/* 姿态帧超时：C3 采样 50ms 一帧，20 帧（1s）收不到就回中立位。
+ * 校准期间 C3 会显式发 calibrating=true，不必等这个兜底。 */
+#define WHEEL_IMU_TIMEOUT_MS 1000
 
 /* 遥控接收机三路 PWM 输入（GPIO 双沿中断测脉宽，见 components/rc_capture）。
  *

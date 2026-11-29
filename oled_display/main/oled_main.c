@@ -1,17 +1,21 @@
 /* oled_display：OLED 轮速显示子项目入口（需求方案见
  * docs/2026-11-20-OLED轮速显示子项目-需求方案.md）。
  *
- * 分层（二期 IMU 接入不动这个框架）：
- *   数据接收   feed_ws（WS 遥测帧 → telem_frame_view_t）
+ * 分层：
+ *   数据接收   feed_ws（WS 遥测帧 → telem_frame_view_t；反向发 IMU 帧）
  *   指标计算   speed_calc + dev_cfg（车速换算，配置模型）
+ *   姿态链路   mpu6050/qmc5883p（I2C）→ imu_fusion/attitude（纯 C 解算/校准）
+ *              → attitude_link（任务/上行）。主源与磁力计慢修开关都在
+ *              components/app_cfg/include/app_cfg.h 里改，不走 menuconfig
  *   显示渲染   ui_render（布局/字形，纯 C）→ ssd1306（I2C 硬件层）
- * 另有 http_portal：配置页 + OTA（双分区回滚）。
+ * 另有 http_portal：配置页 + 姿态 API + OTA（双分区回滚）。
  *
  * 显示任务每 200ms 刷一帧：开机先出信息小页面（IP/版本/配置摘要，
  * 供查地址），随后进主视图；断线判定用遥测帧到达间隔，超阈值清屏出
  * 断开标记，一帧到达立即恢复。 */
 #include <string.h>
 
+#include "attitude_link.h"
 #include "dev_cfg.h"
 #include "dev_cfg_store.h"
 #include "esp_app_desc.h"
@@ -122,6 +126,8 @@ void app_main(void)
     ESP_ERROR_CHECK(net_wifi_start(&s_cfg));
     ESP_ERROR_CHECK(http_portal_start(&s_cfg));
     ESP_ERROR_CHECK(feed_ws_start(&s_cfg));
+    /* 姿态采样：开机自动 3 秒校准，期间上行帧 valid=false，车端舵机回中 */
+    ESP_ERROR_CHECK(attitude_link_start());
 
     /* 显示任务：周期刷屏 + 断开判定 */
     if (xTaskCreate(display_task, "disp", 4096, NULL, 4, NULL) != pdPASS) {

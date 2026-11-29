@@ -84,6 +84,9 @@ esp_err_t net_wifi_start(const dev_cfg_t *cfg)
     ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_STA, &sta), TAG, "sta config");
     ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_AP, &ap), TAG, "ap config");
     ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "start");
+    /* 姿态帧 20Hz 要低延迟：关掉 modem sleep，否则空口排队会多出上百毫秒，
+     * 舵机跟手性明显变差。C3 由车上供电，不差这点功耗。 */
+    ESP_RETURN_ON_ERROR(esp_wifi_set_ps(WIFI_PS_NONE), TAG, "wifi ps");
 
     ESP_LOGI(TAG, "配置热点 \"%s\" 已开启，手机直连后打开 http://%s/",
              NET_WIFI_AP_SSID, NET_WIFI_AP_IP);

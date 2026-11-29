@@ -1,7 +1,6 @@
 /* ssd1306：0.96" OLED（SSD1306 128×64，I2C 0x3C）薄驱动（IDF 依赖，不宿主机测）。
  * 接线：SCL=GPIO6、SDA=GPIO7、VCC=3V3、GND。模块自带上拉，直连。
- * 二期 MPU6050（0x68）与屏共用这条 I2C 总线：总线句柄在本模块创建，
- * 到时候把 device 挂到同一 bus 上即可，接线按共总线规划留位。 */
+ * 总线由 i2c_bus 统一创建；二期 QMC5883P（0x2C）挂在同一条总线上。 */
 #ifndef SSD1306_DRIVER_H
 #define SSD1306_DRIVER_H
 

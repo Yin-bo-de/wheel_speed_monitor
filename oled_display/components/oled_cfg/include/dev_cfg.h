@@ -29,7 +29,7 @@ typedef struct {
     uint32_t disconnect_ms; /* 断开判定阈值 */
 } dev_cfg_t;
 
-/* 几何默认值（数值项）；WiFi 凭据默认值由 dev_cfg_store 从 Kconfig 取 */
+/* 纯 C 侧的基础默认值；实际生效的编译期默认值见 app_cfg.h（dev_cfg_store 覆盖） */
 void dev_cfg_defaults(dev_cfg_t *c);
 
 /* 逐字段校验（长度/范围/字符集），失败字段的错误码含义见实现 */

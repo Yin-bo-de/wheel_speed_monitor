@@ -12,6 +12,7 @@
 
 #include "config_params.h"
 #include "sim_source.h"
+#include "telem_frame.h"
 #include "wheel_speed_collector.h"
 #include "wheel_speed_render.h"
 
@@ -42,6 +43,12 @@ esp_err_t wheel_bench_apply_config(const cfg_params_t *cfg);
  * OTA 侧必须在任何 flash 写（含日志刷盘）之前等回执。 */
 void wheel_servo_mute_set(bool mute);
 bool wheel_servo_muted(void);
+
+/* ---- 二期：C3 姿态指令（httpd 任务写、采样任务读）----
+ * 整帧拷贝放进临界区：角度和时间戳必须同源，分开读会出现"新角度配旧时间"
+ * 的撕裂。采样任务只读拷贝，不在锁内算舵机映射。 */
+void wheel_bench_set_imu(const telem_imu_view_t *imu);
+bool wheel_bench_get_imu(telem_imu_view_t *out);
 
 #ifdef __cplusplus
 }

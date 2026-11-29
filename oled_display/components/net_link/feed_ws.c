@@ -33,6 +33,21 @@ void feed_ws_snapshot(feed_state_t *out)
     xSemaphoreGive(s_lock);
 }
 
+esp_err_t feed_ws_send_text(const char *text, size_t len)
+{
+    if (s_client == NULL || text == NULL || len == 0) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!s_state.ws_connected) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    /* 100ms 足够：姿态帧只有一两百字节，超时说明链路已经不行了，
+     * 丢掉这一帧，下一拍再发；车端有 1s 超时回中兜底。 */
+    int sent = esp_websocket_client_send_text(s_client, text, (int)len,
+                                              pdMS_TO_TICKS(100));
+    return sent < 0 ? ESP_FAIL : ESP_OK;
+}
+
 static void ws_event_handler(void *arg, esp_event_base_t base,
                              int32_t id, void *data)
 {

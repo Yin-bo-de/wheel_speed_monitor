@@ -8,6 +8,8 @@
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_system.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 #include "bench_cam.h"
 #include "bench_cam_stream.h"
@@ -15,6 +17,7 @@
 #include "bench_log.h"
 #include "bench_ota.h"
 #include "config_store.h"
+#include "wheel_bench.h"
 #include "wheel_config.h"
 
 static const char *TAG = "benchhttp";
@@ -493,7 +496,6 @@ static esp_err_t ws_handler(httpd_req_t *req)
         return ESP_FAIL;
     }
     payload[frame.len] = '\0';
-    ESP_LOGI(TAG, "WS frame: %s", payload);
 
     /* 命令路由 */
     cJSON *root = cJSON_Parse(payload);
@@ -502,8 +504,20 @@ static esp_err_t ws_handler(httpd_req_t *req)
         return ESP_OK;
     }
     cJSON *jtype = cJSON_GetObjectItem(root, "type");
+    /* 姿态帧 20Hz 连续到达，不能按普通命令逐帧打日志（会把车端日志刷爆） */
+    bool is_imu = jtype != NULL && jtype->valuestring != NULL &&
+                  strcmp(jtype->valuestring, "imu") == 0;
+    if (!is_imu) {
+        ESP_LOGI(TAG, "WS frame: %s", payload);
+    }
     if (jtype != NULL && jtype->valuestring != NULL) {
-        if (strcmp(jtype->valuestring, "set_cfg") == 0) {
+        if (is_imu) {
+            telem_imu_view_t imu;
+            if (telem_imu_parse(payload, strlen(payload), &imu)) {
+                imu.rx_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+                wheel_bench_set_imu(&imu);
+            }
+        } else if (strcmp(jtype->valuestring, "set_cfg") == 0) {
             handle_set_cfg(payload);
         } else if (strcmp(jtype->valuestring, "reset_counts") == 0) {
             handle_reset_counts();

@@ -63,9 +63,9 @@ static wheel_chan_cfg_t s_chan_cfg[WHEEL_COUNT];
  * 配置从 s_cfg 每拍现读现用，不跨任务共享可变结构。 */
 static servo_sim_t s_servo_sim;
 static servo_ledc_t s_servo_ledc;
-/* 自控舵机两路（v7 底板 J10/J11）：不接策略链，输出只有一个中立位（可反转）。
- * 与差速组同规矩，执行器的选择/初始化/寄存器写全在采样任务里做；将来 MPU6050
- * 姿态控制逻辑接进来时只改 servo_auto_out_us() 算出的目标。 */
+/* 自控舵机两路（v7 底板 J10/J11）：不接策略链，目标是中立位 ± 姿态偏转
+ * （C3 的 QMC5883P 角度经 WS 上行）。与差速组同规矩，执行器的选择/初始化/
+ * 寄存器写全在采样任务里做；姿态逻辑只改 servo_auto_out_us() 算出的目标。 */
 static servo_ledc_auto_t s_servo_auto;
 static servo_sim_t s_servo_auto_sim;             /* 模拟舵机模型（可切） */
 static servo_auto_render_state_t s_servo_auto_disp; /* 采样任务写、ws_push 读 */
@@ -96,6 +96,33 @@ void wheel_servo_mute_set(bool mute)
 bool wheel_servo_muted(void)
 {
     return s_servo_muted;
+}
+
+/* ---- 二期：C3 姿态指令（httpd 写、采样任务读）----
+ * 帧很小，直接整帧临界区拷贝；采样任务拿到的是同源快照。 */
+static portMUX_TYPE s_imu_mux = portMUX_INITIALIZER_UNLOCKED;
+static telem_imu_view_t s_imu_cmd;
+
+void wheel_bench_set_imu(const telem_imu_view_t *imu)
+{
+    if (imu == NULL) {
+        return;
+    }
+    portENTER_CRITICAL(&s_imu_mux);
+    s_imu_cmd = *imu;
+    portEXIT_CRITICAL(&s_imu_mux);
+}
+
+bool wheel_bench_get_imu(telem_imu_view_t *out)
+{
+    if (out == NULL) {
+        return false;
+    }
+    portENTER_CRITICAL(&s_imu_mux);
+    *out = s_imu_cmd;
+    bool seen = s_imu_cmd.rx_ms != 0;
+    portEXIT_CRITICAL(&s_imu_mux);
+    return seen;
 }
 
 /* 执行器绑定：ops 和它的 ctx 必须同源。拆成两个独立变量就会出现"新 ops + 旧 ctx"
@@ -458,22 +485,44 @@ static const telem_collector_ops_t s_servo_ops = {
 
 /* ---- 自控舵机（J10/J11，独立于差速策略链） ---- */
 
-/* 中立位 → 实际输出：反转对 500..2500 量程做镜像（1500 不动），
- * 1000..2000 的配置值映射后仍落在量程内。 */
-static uint32_t servo_auto_out_us(int ch)
+/* 中立位 + 姿态偏转 → 实际输出。角度先按 ±WHEEL_SERVO_AUTO_MAX_DEG 归一到
+ * ±1，再乘行程 µs 叠到中立位上；最后按 invert 对 500..2500 量程做镜像
+ * （1500 不动），中心与方向一起翻，适配镜像安装的舵机。 */
+static uint32_t servo_auto_out_us(int ch, float angle_deg)
 {
-    uint32_t us = s_cfg.servo_auto_neutral_us[ch];
-    return s_cfg.servo_auto_invert[ch] ? (SERVO_ACT_MIN_US + SERVO_ACT_MAX_US - us) : us;
+    float ratio = angle_deg / WHEEL_SERVO_AUTO_MAX_DEG;
+    if (ratio > 1.0f) {
+        ratio = 1.0f;
+    } else if (ratio < -1.0f) {
+        ratio = -1.0f;
+    }
+    int32_t us = (int32_t)s_cfg.servo_auto_neutral_us[ch] +
+                 (int32_t)(ratio * (float)WHEEL_SERVO_AUTO_TRAVEL_US);
+    if (us < (int32_t)CFG_SERVO_AUTO_US_MIN) {
+        us = (int32_t)CFG_SERVO_AUTO_US_MIN;
+    } else if (us > (int32_t)CFG_SERVO_AUTO_US_MAX) {
+        us = (int32_t)CFG_SERVO_AUTO_US_MAX;
+    }
+    if (s_cfg.servo_auto_invert[ch]) {
+        us = (int32_t)SERVO_ACT_MIN_US + (int32_t)SERVO_ACT_MAX_US - us;
+    }
+    return (uint32_t)us;
 }
 
-/* 每拍推进：目标只由配置决定，执行器按 servo_auto_sim 二选一。
- * 初始化/停波/写寄存器全落在采样任务上下文（与差速组同一条纪律）。 */
+/* 每拍推进：目标 = 中立位 + 姿态偏转；没有有效姿态帧（未校准、校准中、
+ * 超时）一律回中立位——C3 掉线时舵机不能停在最后一个角度上。
+ * 执行器按 servo_auto_sim 二选一，初始化/停波/写寄存器全落在采样任务上下文。 */
 static void servo_auto_step(uint32_t now_ms)
 {
+    telem_imu_view_t imu;
+    bool imu_ok = wheel_bench_get_imu(&imu) && imu.valid && !imu.calibrating &&
+                  (uint32_t)(now_ms - imu.rx_ms) <= WHEEL_IMU_TIMEOUT_MS;
+    float yaw = imu_ok ? imu.yaw_deg : 0.0f;
+    float pitch = imu_ok ? imu.pitch_deg : 0.0f;
+
     uint32_t target[SERVO_LEDC_AUTO_CHANNELS];
-    for (int i = 0; i < SERVO_LEDC_AUTO_CHANNELS; i++) {
-        target[i] = servo_auto_out_us(i);
-    }
+    target[0] = servo_auto_out_us(0, yaw);   /* 左右旋转 → GPIO2 */
+    target[1] = servo_auto_out_us(1, pitch); /* 前后倾斜 → GPIO48 */
 
     servo_auto_render_state_t *d = &s_servo_auto_disp;
     d->sim = s_cfg.servo_auto_sim;

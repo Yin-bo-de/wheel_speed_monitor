@@ -205,7 +205,9 @@
   <div class="card" style="margin-top:12px">
     <h2>自控舵机 <span class="note">(J10/J11 · GPIO2/48 · 指令 → 到达)</span> <span class="note" id="asrc">—</span></h2>
     <div id="auto-servos"></div>
-    <p class="hint">进度条量程 1000–2000µs（50Hz 下占空比 5%–10%）。设置页可微调中立位、反转输出，
+    <p class="hint">进度条量程 1000–2000µs（50Hz 下占空比 5%–10%）。二期由 C3 的 QMC5883P 姿态驱动：
+      左右旋转 → 自控 1（GPIO2），前后倾斜 → 自控 2（GPIO48），±30° 对应中立位 ±400µs。
+      C3 掉线、校准中或数据无效时两路自动回中立位。设置页可微调中立位、反转输出，
       或切到模拟舵机模型观察「指令 → 到达」的移动过程。</p>
   </div>
 
