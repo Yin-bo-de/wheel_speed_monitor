@@ -65,7 +65,10 @@ chk(body, 'layers')
 boolean(body, panel_box('screen', 0, 0, 2.45, 30.70, 30.30, 6.9))
 boolean(body, panel_box('pry_up',  16.30, 0, 2.25, 2.20, 10.0, 6.5))
 boolean(body, panel_box('pry_dn', -16.30, 0, 2.25, 2.20, 10.0, 6.5))
-boolean(body, panel_box('cslot', 0, 0, 6.6, 4.0, 14.0, 3.2))
+# OLED pin opening at the top of the screen, behind the recess at the top of P11
+# (P11 recess a 13.7..15.2, b +-2.5).  3 mm high x 12 mm long clears the 4-pin
+# row (10.4 mm) with 0.8 mm each side; the header stays on the case side.
+boolean(body, panel_box('pin_slot', 13.55, 0, 6.85, 3.00, 12.0, 2.30))
 chk(body, 'screen')
 
 # ---------------------------------------------------------------- 4. open back + cover seat (one cutter)
@@ -100,15 +103,17 @@ for sy in (-1, 1):
 # ---------------------------------------------------------------- 9. L2 floor features left in the body
 # The C3 rails and the two obj_4 bosses now live on the L2 tray; the body keeps
 # only the battery lead hole through shelf A.  L1 (battery bay) stays as is.
-cut(body, 'wire_hole', 12.6, 14.4, -5.0, 5.0, L_BAT[1], L_C3[0])
+boolean(body, cyl('wire_hole', 12.4, -18.5, L_BAT[1] - 0.3, L_C3[0] + 0.3, 1.2))
 # battery front stop tabs
 add(body, 'tab', 13.2, 16.4, -25.5, -17.5, 2.0, 4.4)
 add(body, 'tab', 13.2, 16.4, 17.5, 25.5, 2.0, 4.4)
 chk(body, 'L2 body')
 
 # ---------------------------------------------------------------- 9b. L3: passages only (rails live on the tray)
-for (wx, wy) in ((2.6, -6.0), (2.6, 0.0), (2.6, 6.0), (2.6, 10.0)):
-    boolean(body, cyl('wire', wx, wy, L_C3[1], L_PWR[0], 1.6))         # O3.2 L2<->L3 passages
+# L3 tray passages: one O3.6 OLED shaft (front middle) and one O3.2 battery
+# wire hole under the TP4056; the old four O3.2 holes are gone.
+boolean(body, cyl('oled_pass', 0.6, 2.0, L_C3[1] - 0.3, L_PWR[0] + 0.3, 1.8))
+boolean(body, cyl('batt_pass', 3.7, -16.0, L_C3[1] - 0.3, L_PWR[0] + 0.3, 1.6))
 for wy in BOOST_PWR[1]:                                               # boost power wires -> L2
     boolean(body, cyl('pwr', BOOST_PWR[0], wy, L_C3[1], L_PWR[0], 1.6))
 
@@ -118,7 +123,7 @@ for wy in BOOST_PWR[1]:                                               # boost po
 SHAFT_BOT = 18.3
 boolean(body, box('mpu_shaft', *MPU_HDR, SHAFT_BOT, L_SEN[0]))
 boolean(body, box('qmc_shaft', *QMC_HDR, SHAFT_BOT, L_SEN[0]))
-boolean(body, cyl('l34_pass', 0.0, 2.0, L_SEN[0] - 1.2, L_SEN[0], 1.8))
+# the old O3.6 L3<->L4 passage at (0, 2) is deleted with the L4 tray hole
 chk(body, 'L3+L4 body')
 
 # ---------------------------------------------------------------- 11. appearance chamfer (before the imported fork)
@@ -170,12 +175,12 @@ back = box('back', BX0, BX0 + 2.0, -27.2, 27.2, 1.0, 35.5)
 for sy in (-1, 1):
     boolean(back, cyly('bscrew_h', -25.0, 24.0*sy, 9.35, 1.6, 1.4))
     boolean(back, cyly('bscrew_h', -25.0, 24.0*sy, 29.25, 1.6, 1.4))
-# USB-C ports follow the tray: C3 +0.8 (9.8..14.0), TP4056 +0.2 (21.7..26.7)
-boolean(back, box('u1', BX0 - 1, BX0 + 2.5, -5.0, 5.0, 10.2, 14.8))
-boolean(back, box('u2', BX0 - 1, BX0 + 2.5, -20.5, -11.5, 22.0, 26.2))
-# 1 mm countersink so the plug can seat fully
-boolean(back, box('u1c', BX0 - 1, BX0 + 1.0, -7.0, 7.0, 9.7, 15.3))
-boolean(back, box('u2c', BX0 - 1, BX0 + 1.0, -22.5, -9.5, 21.5, 26.7))
+# The two USB-C openings are not cut here: they live in section 17, after the
+# global bevel.  Their bore is a 9.0 x 3.4 straight land with a 0.6 x 45 deg
+# lead-in on the back face and a 0.3 chamfer inside; beveling those rims would
+# eat the land that actually holds the socket.  The old 1 mm deep, 2 mm / 1 mm
+# oversize counterbores (u1c/u2c) are gone with them, so the opening now frames
+# the 8.94 x 3.26 shell with 0.03 per side in Y and 0.07 in Z.
 # rear backstops: keep the L3 modules from sliding back when a plug is pulled out.
 # z0 = 21.8 so the ribs clear the L3 tray floor (top 21.7).  The boost pocket now
 # has its own back wall on the tray, so it needs no rib.
@@ -224,7 +229,7 @@ def tadd(t, name, x0, x1, y0, y1, z0, z1):
 # ---------------- L2 tray (C3 + obj_4 clamp)
 tl2 = tray_shell('tray_l2', FL_L2, T_L2, YH_L2)
 tl2z1 = TOP_L2 + 3.4                                     # rail top 13.2
-tcut(tl2, 'wh', 12.6, 14.4, -5.0, 5.0, FL_L2 - 0.3, TOP_L2 + 0.3)   # battery leads
+boolean(tl2, cyl('wh', 12.4, -18.5, FL_L2 - 0.3, TOP_L2 + 0.3, 1.2))  # battery leads, Y side
 tadd(tl2, 'hnd', INX, -22.0, 9.0, 19.0, FL_L2, 18.5)               # pull handle
 tadd(tl2, 'c3f', 4.65, 5.85, -9.3, 9.3, TOP_L2 - 0.2, tl2z1)
 for sy in (-1, 1):
@@ -233,16 +238,15 @@ for sy in (-1, 1):
 for py in (-13.0, 13.0):                                 # obj_4 clamp bosses (+0.8)
     boolean(tl2, cyl('boss', -15.51, py, TOP_L2 - 0.2, 13.0, 3.0), 'UNION')
     boolean(tl2, cyl('boss_pilot', -15.51, py, 10.2, 13.2, 0.85))
-# the front-wall cable slot must stay open behind the tray
-boolean(tl2, panel_box('cslot_tray', 0, 0, 6.6, 4.0, 14.0, 3.2))
+# the old front-wall cable slot is gone; the OLED wires now leave through the top
 
 # ---------------- L3 tray (TP4056 + boost)
 tl3 = tray_shell('tray_l3', FL_L3, T_L3, YH_L3)
 tl3z1 = TOP_L3 + 2.2                                     # rail top 23.9 (front wall slopes in)
 tcut(tl3, 'mpu', *MPU_HDR, FL_L3 - 0.3, TOP_L3 + 0.3)
 tcut(tl3, 'qmc', *QMC_HDR, FL_L3 - 0.3, TOP_L3 + 0.3)
-for (wx, wy) in ((2.6, -6.0), (2.6, 0.0), (2.6, 6.0), (2.6, 10.0)):
-    boolean(tl3, cyl('wire_t', wx, wy, FL_L3 - 0.3, TOP_L3 + 0.3, 1.6))
+boolean(tl3, cyl('oled_t', 0.6, 2.0, FL_L3 - 0.3, TOP_L3 + 0.3, 1.8))
+boolean(tl3, cyl('batt_t', 3.7, -16.0, FL_L3 - 0.3, TOP_L3 + 0.3, 1.6))
 tadd(tl3, 'hnd', INX, -22.0, -4.0, 4.0, FL_L3, 27.0)               # pull handle (middle channel)
 # TP4056 28 x 17, USB-C leaves at -X through the back cover: back edge is the
 # tray edge (the cover ribs take the plug push), the other three sides get walls
@@ -279,8 +283,45 @@ tadd(tl4, 'qb', -19.05, -17.85, 4.4, 21.3, TOP_L4 - 0.2, tl4z1)
 tadd(tl4, 'qf', -3.95, -2.75, 4.4, 21.3, TOP_L4 - 0.2, tl4z1)
 tadd(tl4, 'qn', -17.95, -3.85, 4.4, 5.4, TOP_L4 - 0.2, tl4z1)
 tadd(tl4, 'qp', -17.95, -3.85, 20.1, 21.3, TOP_L4 - 0.2, tl4z1)
-# L3<->L4 routing hole: cut last and full height, it now sits in the free middle
-boolean(tl4, cyl('l34_t', 0.0, 2.0, FL_L4 - 0.3, tl4z1 + 0.3, 1.8))
+# the old O3.6 L3<->L4 routing hole is gone; the L4 tray floor is closed here
+
+# ---------------------------------------------------------------- 17. USB-C openings
+# Both modules carry a standard 16-pin Type-C receptacle: 8.94 x 3.26 mm shell,
+# centred on the module width.  The through bore is the shell outline +0.06 in Y
+# and +0.14 in Z, so the socket sits in the opening with a hair of clearance.
+# The back face gets a 0.6 x 45 deg lead-in, the inside a 0.3 chamfer; the 1.1 mm
+# straight land between them is what actually holds the connector.  Cut here,
+# after the section 15 bevel: beveling the rims would eat that straight land.
+TC_W, TC_H = 8.94, 3.26
+TC_DY, TC_DZ = 0.06, 0.14
+
+def typec_hole(name, yc, ztop, co=0.6, ci=0.3):
+    ya, yb = yc - (TC_W + TC_DY) / 2.0, yc + (TC_W + TC_DY) / 2.0
+    za, zb = ztop - TC_H - TC_DZ / 2.0, ztop + TC_DZ / 2.0
+    rings = ((BX0 - 0.5, ya - co, yb + co, za - co, zb + co),
+             (BX0, ya - co, yb + co, za - co, zb + co),
+             (BX0 + co, ya, yb, za, zb),
+             (BX0 + 2.0 - ci, ya, yb, za, zb),
+             (BX0 + 2.0, ya - ci, yb + ci, za - ci, zb + ci),
+             (BX0 + 2.5, ya - ci, yb + ci, za - ci, zb + ci))
+    verts, faces = [], []
+    for (x, y0, y1, z0, z1) in rings:
+        verts += [(x, y0, z0), (x, y1, z0), (x, y1, z1), (x, y0, z1)]
+    for k in range(len(rings) - 1):
+        a, b = k * 4, (k + 1) * 4
+        for i in range(4):
+            j = (i + 1) % 4
+            faces.append((a + i, a + j, b + j, b + i))
+    last = (len(rings) - 1) * 4
+    faces.append((3, 2, 1, 0))
+    faces.append((last, last + 1, last + 2, last + 3))
+    boolean(back, obj_from(name, verts, faces))
+
+# C3 SuperMini: shell top = module top 14.0 (tray floor 9.8 + 4.2), centred on y=0
+typec_hole('u1', 0.0, TOP_L2 + 4.2)
+# TP4056: shell top = module top 26.7 (tray floor 21.7 + 5.0), centred on y=-16
+typec_hole('u2', -16.0, TOP_L3 + 5.0)
+chk(back, 'back ports')
 
 # ---------------------------------------------------------------- cleanup + report
 for ob in (body, lid, back, tl2, tl3, tl4):
