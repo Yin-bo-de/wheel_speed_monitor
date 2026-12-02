@@ -148,6 +148,17 @@ for (px, py) in POSTS:
     boolean(body, cyl('pilot', px, py, 29.8, LID_BOTTOM + 1.0, 1.025))
 chk(body, 'pilots')
 
+# ---------------------------------------------------------------- 12b. lid pry slot
+# The lid sits 0.2 below the body top with 0.2 clearance all round; with the four
+# screws out there is nothing to grab.  This notch turns the 1 mm rear lip behind
+# the lid edge into a 12 mm wide window, leaving a 1.2 mm vertical channel between
+# the back cover and the lid.  A 1 mm blade drops down that channel and hooks the
+# lid's underside (the cavity below is open); the back cover closes the slot from
+# behind and the L4 pull handle stays 1.0 below the lid bottom.
+PRY_LID = (-24.0, -21.6, -6.0, 6.0, LID_BOTTOM, BZ1 + 0.2)
+cut(body, 'lid_pry', *PRY_LID)
+chk(body, 'lid pry')
+
 # ---------------------------------------------------------------- 13. top lid
 lid = box('lid', INX + 0.2, BX1, -INY + 0.2, INY - 0.2, LID_BOTTOM, BZ1 - 0.2)
 boolean(lid, xform_box('flid', 700, 700, 700, R_CUT, P0_IN + N*350 + N*0.2))
@@ -171,6 +182,10 @@ boolean(back, box('u2c', BX0 - 1, BX0 + 1.0, -22.5, -9.5, 21.5, 26.7))
 for (y0, y1, z0, z1, x1) in ((-24.2, -20.9, 21.8, 26.6, -22.8),
                              (-11.1, -7.7, 21.8, 26.6, -22.8)):
     boolean(back, box('rib', BX0 + 1.4, x1, y0, y1, z0, z1), 'UNION')
+
+# back-cover pry notch: a 10 x 1.3 window in the top edge, through the plate.
+# A pick goes in from behind and hooks the lower edge to pull the cover out.
+cut(back, 'back_pry', BX0 - 0.5, BX0 + 2.5, -5.0, 5.0, 34.2, 35.7)
 
 # ---------------------------------------------------------------- 15. appearance chamfer
 def bevel(ob, width=0.5, seg=2, angle=45.0):

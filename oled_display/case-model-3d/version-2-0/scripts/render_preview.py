@@ -94,4 +94,14 @@ for tgt in ('tray_l2', 'tray_l3', 'tray_l4'):
                   (min(p.y for p in bb) + max(p.y for p in bb)) / 2,
                   (min(p.z for p in bb) + max(p.z for p in bb)) / 2))
     shoot(OUT + '/v3_%s.png' % tgt, ctr, (-0.80, -0.62, 0.62), 72.0)
+
+# 4) lid pry slot close-up: rear top, everything back in place
+for o in bpy.data.objects:
+    if o.type == 'MESH':
+        o.location = (0.0, 0.0, 0.0)
+only(ALL)
+shoot(OUT + '/v3_preview_pry.png', (-21.6, 0.0, 35.6), (-0.58, 0.26, 0.77), 24.0)
+
+# 5) back-cover pry notch close-up: top centre of the back plate
+shoot(OUT + '/v3_preview_pry_back.png', (-24.6, 0.0, 34.9), (-0.60, 0.32, 0.73), 18.0)
 only(ALL)
