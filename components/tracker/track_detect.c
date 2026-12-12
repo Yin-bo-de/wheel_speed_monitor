@@ -1,0 +1,1105 @@
+/* track_detect 实现：见头文件注释。 */
+#include "track_detect.h"
+
+#include <math.h>
+#include <stddef.h>
+#include <string.h>
+
+/* 再小的画面连最小框都放不下，也不值得跑一遍搜索。 */
+#define TRACK_MIN_FRAME    32u
+/* 半分辨率下的最小框边长（对应原始分辨率 4 像素）。 */
+#define TRACK_HALF_MIN_BOX 2
+/* 验证用 patch 缓冲边长：候选框再大也先最近邻抽稀到这个尺寸以内，
+ * ZNCC 和直方图的逐像素开销因此有上界，与目标在画面里占多大无关。 */
+#define TRACK_PATCH_MAX    48
+#define TRACK_PATCH_STRIDE (TRACK_PATCH_MAX * 2)
+#define TRACK_MAX_CANDS    3
+/* dt 超过它视为时间基断了：不做外推、速度清零。 */
+#define TRACK_MAX_DT_MS    500u
+#define TRACK_TPL_N        (TRACK_TPL_SIZE * TRACK_TPL_SIZE)
+/* SEARCH 态相邻尺度的边长比。 */
+#define TRACK_SCALE_RATIO  1.15f
+/* 与 track_ref.c 的 REF_CROP_DIV 一致，改一处必须改两处。 */
+#define TRACK_CROP_DIV     10
+
+/* TRACK/LOST 态只在这几个尺度上找：目标在相邻两帧之间不会忽大忽小。 */
+static const float s_track_scales[] = { 0.80f, 0.90f, 1.00f, 1.12f, 1.25f };
+#define TRACK_TRACK_SCALES_N ((int)(sizeof(s_track_scales) / sizeof(s_track_scales[0])))
+
+struct track_ctx_s {
+    uint16_t      frame_w, frame_h;
+    uint16_t      hw, hh;          /* 隔点采样后的半分辨率尺寸 */
+    track_cfg_t   cfg;
+    track_ref_t   ref;
+    bool          has_ref;
+    track_state_t state;
+    uint8_t       lock_count;
+    uint32_t      lost_frames;
+    bool          f_init;          /* 滤波器是否已经吃过测量 */
+    float         cx, cy, bw, bh;  /* 平滑后的框：中心 + 尺寸 */
+    float         vx, vy, vw, vh;  /* 像素速度 */
+    uint32_t      last_ms;
+    uint32_t     *integ;           /* (hw+1)*(hh+1) 积分图 */
+    uint8_t      *patch;           /* TRACK_PATCH_MAX² 的验证用 patch */
+};
+
+/* 候选框。粗扫阶段坐标和尺寸是半分辨率像素；细扫结束后整体乘 2 换算成
+ * 原始分辨率，之后的验证与位置/尺度细化都按整像素做。 */
+typedef struct {
+    int16_t x, y, bw, bh;
+    int16_t step;                  /* 粗扫步长，细扫时用来定范围 */
+    float   contrast;              /* 排序用：窗口均值 − 环绕均值 */
+    float   score;                 /* 窗口反投影均值 */
+    float   ncc;
+    float   hist;
+} track_cand_t;
+
+typedef struct {
+    track_cand_t c[TRACK_MAX_CANDS];
+    int          n;
+} track_cands_t;
+
+typedef struct {
+    size_t integ;
+    size_t patch;
+    size_t total;
+} track_layout_t;
+
+static inline uint16_t rd_px(const uint8_t *p)
+{
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+/* patch 像素的整数亮度，与 track_ref.c 的 px_luma 同一公式。
+ * patch 按字节存：p[0] = 低字节（G 低 3 位 + B），p[1] = 高字节（R + G 高 3 位）。 */
+static inline uint32_t patch_luma(const uint8_t *p)
+{
+    uint32_t r = ((uint32_t)p[1] >> 3) & 0x1Fu;
+    uint32_t g = (((uint32_t)p[1] << 3) | ((uint32_t)p[0] >> 5)) & 0x3Fu;
+    uint32_t b = (uint32_t)p[0] & 0x1Fu;
+    r = (r << 3) | (r >> 2);
+    g = (g << 2) | (g >> 4);
+    b = (b << 3) | (b >> 2);
+    return (77u * r + 150u * g + 29u * b) >> 8;
+}
+
+static inline size_t align4(size_t v)
+{
+    return (v + 3u) & ~(size_t)3u;
+}
+
+static bool layout_calc(uint16_t w, uint16_t h, track_layout_t *lo)
+{
+    if (w < TRACK_MIN_FRAME || h < TRACK_MIN_FRAME) {
+        return false;
+    }
+    size_t hw = ((size_t)w + 1u) / 2u;
+    size_t hh = ((size_t)h + 1u) / 2u;
+    size_t off = align4(sizeof(struct track_ctx_s));
+    lo->integ = off;
+    off = align4(off + (hw + 1u) * (hh + 1u) * sizeof(uint32_t));
+    lo->patch = off;
+    off = align4(off + (size_t)TRACK_PATCH_STRIDE * TRACK_PATCH_MAX);
+    lo->total = off;
+    return true;
+}
+
+void track_default_cfg(track_cfg_t *cfg)
+{
+    if (cfg == NULL) {
+        return;
+    }
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->score_thr = 0.30f;
+    cfg->score_thr_track = 0.20f;
+    cfg->ncc_thr = 0.55f;
+    cfg->ncc_thr_track = 0.40f;
+    cfg->hist_thr = 0.60f;
+    cfg->hist_thr_track = 0.45f;
+    cfg->min_box_px = 16;
+    cfg->max_box_px = 160;
+    cfg->lock_frames = 3;
+    cfg->lost_grace = 6;
+    cfg->local_ratio = 1.5f;
+    cfg->alpha = 0.6f;
+    cfg->beta = 0.2f;
+}
+
+/* 把会让搜索无从下手的字段夹回安全范围：零框、零增益、零半径都会让
+ * 循环空转或除零。比较写成 !(x > lo) 的形式，NaN 也会被夹住。 */
+static void sanitize_cfg(track_cfg_t *cfg)
+{
+    if (cfg->min_box_px < 4u) {
+        cfg->min_box_px = 4u;
+    }
+    if (cfg->max_box_px < cfg->min_box_px) {
+        cfg->max_box_px = cfg->min_box_px;
+    }
+    if (cfg->lock_frames == 0u) {
+        cfg->lock_frames = 1u;
+    }
+    if (cfg->lost_grace == 0u) {
+        cfg->lost_grace = 1u;
+    }
+    if (!(cfg->local_ratio > 0.1f)) {
+        cfg->local_ratio = 0.1f;
+    } else if (cfg->local_ratio > 8.0f) {
+        cfg->local_ratio = 8.0f;
+    }
+    if (!(cfg->alpha >= 0.0f)) {
+        cfg->alpha = 0.0f;
+    } else if (cfg->alpha > 1.0f) {
+        cfg->alpha = 1.0f;
+    }
+    if (!(cfg->beta >= 0.0f)) {
+        cfg->beta = 0.0f;
+    } else if (cfg->beta > 1.0f) {
+        cfg->beta = 1.0f;
+    }
+}
+
+size_t track_ctx_size(uint16_t frame_w, uint16_t frame_h)
+{
+    track_layout_t lo;
+    if (!layout_calc(frame_w, frame_h, &lo)) {
+        return 0;
+    }
+    return lo.total;
+}
+
+esp_err_t track_init(void *mem, size_t mem_size, uint16_t frame_w, uint16_t frame_h, const track_cfg_t *cfg)
+{
+    track_layout_t lo;
+    if (mem == NULL || !layout_calc(frame_w, frame_h, &lo)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (mem_size < lo.total) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    struct track_ctx_s *ctx = (struct track_ctx_s *)mem;
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->frame_w = frame_w;
+    ctx->frame_h = frame_h;
+    ctx->hw = (uint16_t)(((uint32_t)frame_w + 1u) / 2u);
+    ctx->hh = (uint16_t)(((uint32_t)frame_h + 1u) / 2u);
+    ctx->integ = (uint32_t *)(void *)((uint8_t *)mem + lo.integ);
+    ctx->patch = (uint8_t *)mem + lo.patch;
+    if (cfg != NULL) {
+        ctx->cfg = *cfg;
+    } else {
+        track_default_cfg(&ctx->cfg);
+    }
+    sanitize_cfg(&ctx->cfg);
+    ctx->state = TRACK_STATE_IDLE;
+    return ESP_OK;
+}
+
+void track_set_cfg(track_ctx_t *ctx, const track_cfg_t *cfg)
+{
+    if (ctx == NULL || cfg == NULL) {
+        return;
+    }
+    ctx->cfg = *cfg;
+    sanitize_cfg(&ctx->cfg);
+}
+
+esp_err_t track_set_ref(track_ctx_t *ctx, const track_ref_t *ref)
+{
+    if (ctx == NULL || ref == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (ref->w < TRACK_REF_MIN_W || ref->w > TRACK_REF_MAX_W ||
+        ref->h < TRACK_REF_MIN_H || ref->h > TRACK_REF_MAX_H || !(ref->aspect > 0.0f)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    ctx->ref = *ref;
+    ctx->has_ref = true;
+    ctx->state = TRACK_STATE_SEARCH;
+    ctx->lock_count = 0;
+    ctx->lost_frames = 0;
+    ctx->f_init = false;
+    ctx->vx = ctx->vy = ctx->vw = ctx->vh = 0.0f;
+    return ESP_OK;
+}
+
+void track_clear_ref(track_ctx_t *ctx)
+{
+    if (ctx == NULL) {
+        return;
+    }
+    ctx->has_ref = false;
+    ctx->state = TRACK_STATE_IDLE;
+    ctx->lock_count = 0;
+    ctx->lost_frames = 0;
+    ctx->f_init = false;
+    ctx->cx = ctx->cy = ctx->bw = ctx->bh = 0.0f;
+    ctx->vx = ctx->vy = ctx->vw = ctx->vh = 0.0f;
+}
+
+/* 半分辨率反投影 + 积分图。置信度图不落盘：每个像素查完 lut 直接累加进
+ * 积分图，省下 hw*hh 字节的 PSRAM，行为完全等价。 */
+static void build_integral(const struct track_ctx_s *ctx, const uint8_t *rgb565)
+{
+    const int hw = ctx->hw;
+    const int hh = ctx->hh;
+    const int w1 = hw + 1;
+    const size_t stride = (size_t)ctx->frame_w * 2u;
+    uint32_t *integ = ctx->integ;
+
+    memset(integ, 0, (size_t)w1 * sizeof(uint32_t));
+    for (int j = 0; j < hh; j++) {
+        const uint8_t *src = rgb565 + (size_t)(2 * j) * stride;
+        const uint32_t *prev = integ + (size_t)j * (size_t)w1;
+        uint32_t *row = integ + (size_t)(j + 1) * (size_t)w1;
+        uint32_t acc = 0;
+        row[0] = 0;
+        for (int i = 0; i < hw; i++) {
+            acc += track_ref_backproject(&ctx->ref, rd_px(src + (size_t)(2 * i) * 2u));
+            row[i + 1] = prev[i + 1] + acc;
+        }
+    }
+}
+
+static inline uint32_t box_sum(const struct track_ctx_s *ctx, int x, int y, int bw, int bh)
+{
+    const int w1 = (int)ctx->hw + 1;
+    const uint32_t *r0 = ctx->integ + (size_t)y * (size_t)w1 + (size_t)x;
+    const uint32_t *r1 = r0 + (size_t)bh * (size_t)w1;
+    return r1[bw] - r0[bw] - r1[0] + r0[0];
+}
+
+static inline float box_score(const struct track_ctx_s *ctx, int x, int y, int bw, int bh)
+{
+    return (float)box_sum(ctx, x, y, bw, bh) / ((float)(bw * bh) * 255.0f);
+}
+
+/* 候选排序分数 = 内区均值 − 环绕均值。
+ * 内区取窗口中心 80%：颜色模型就是从参考图的这一块学的，参考图自带的
+ * 背景边角不算进"目标"。环绕 = 内区以外、窗口每边外扩 bw/4 以内。
+ * 只按整窗均值排会偏向"躲在目标肚子里的小框"：它均值最高，却不是目标；
+ * 加上环绕项后，贴着目标边缘的框分数最高——再小一圈，环绕里就混进目标
+ * 自己的颜色，再大一圈，内区里就混进背景。 */
+static inline float box_contrast(const struct track_ctx_s *ctx, int x, int y, int bw, int bh)
+{
+    int m = bw / 4;
+    if (m < 2) {
+        m = 2;
+    }
+    int ox0 = x - m;
+    int oy0 = y - m;
+    int ox1 = x + bw + m;
+    int oy1 = y + bh + m;
+    if (ox0 < 0) {
+        ox0 = 0;
+    }
+    if (oy0 < 0) {
+        oy0 = 0;
+    }
+    if (ox1 > (int)ctx->hw) {
+        ox1 = (int)ctx->hw;
+    }
+    if (oy1 > (int)ctx->hh) {
+        oy1 = (int)ctx->hh;
+    }
+    const int ix = x + bw / TRACK_CROP_DIV;
+    const int iy = y + bh / TRACK_CROP_DIV;
+    const int iw = bw - 2 * (bw / TRACK_CROP_DIV);
+    const int ih = bh - 2 * (bh / TRACK_CROP_DIV);
+    const int area = iw * ih;
+    const int rarea = (ox1 - ox0) * (oy1 - oy0) - area;
+    const uint32_t s = box_sum(ctx, ix, iy, iw, ih);
+    if (rarea <= 0) {
+        return (float)s / ((float)area * 255.0f);
+    }
+    const uint32_t ring = box_sum(ctx, ox0, oy0, ox1 - ox0, oy1 - oy0) - s;
+    return ((float)s * (float)rarea - (float)ring * (float)area) /
+           ((float)area * (float)rarea * 255.0f);
+}
+
+static inline bool cand_overlap(const track_cand_t *a, const track_cand_t *b)
+{
+    return (a->x < b->x + b->bw) && (b->x < a->x + a->bw) &&
+           (a->y < b->y + b->bh) && (b->y < a->y + a->bh);
+}
+
+/* 维护"两两不重叠、对比度最高的三个候选"。新候选与已有候选重叠时二选一：
+ * 留下对比度高的那个。这样先扫到的粗糙窗口挡不住同位置更贴合的窗口，
+ * 列表里又始终不会出现两个互相重叠的候选。 */
+static void cands_offer(track_cands_t *list, const track_cand_t *cand)
+{
+    for (int i = 0; i < list->n; ) {
+        if (!cand_overlap(&list->c[i], cand)) {
+            i++;
+            continue;
+        }
+        if (list->c[i].contrast >= cand->contrast) {
+            return;
+        }
+        for (int j = i; j + 1 < list->n; j++) {
+            list->c[j] = list->c[j + 1];
+        }
+        list->n--;
+    }
+    if (list->n == TRACK_MAX_CANDS && cand->contrast <= list->c[TRACK_MAX_CANDS - 1].contrast) {
+        return;
+    }
+    int pos = (list->n < TRACK_MAX_CANDS) ? list->n++ : TRACK_MAX_CANDS - 1;
+    while (pos > 0 && list->c[pos - 1].contrast < cand->contrast) {
+        list->c[pos] = list->c[pos - 1];
+        pos--;
+    }
+    list->c[pos] = *cand;
+}
+
+/* 在 [xa,xb]×[ya,yb]（闭区间）内按 step 扫一遍，末尾位置一定扫到。 */
+static void scan_rect(const struct track_ctx_s *ctx, track_cands_t *list, int bw, int bh,
+                      int xa, int ya, int xb, int yb, int step)
+{
+    for (int y = ya; ; ) {
+        for (int x = xa; ; ) {
+            track_cand_t cand;
+            cand.x = (int16_t)x;
+            cand.y = (int16_t)y;
+            cand.bw = (int16_t)bw;
+            cand.bh = (int16_t)bh;
+            cand.step = (int16_t)step;
+            cand.score = 0.0f;
+            cand.ncc = 0.0f;
+            cand.hist = 0.0f;
+            cand.contrast = box_contrast(ctx, x, y, bw, bh);
+            cands_offer(list, &cand);
+            if (x >= xb) {
+                break;
+            }
+            x = (x + step > xb) ? xb : x + step;
+        }
+        if (y >= yb) {
+            break;
+        }
+        y = (y + step > yb) ? yb : y + step;
+    }
+}
+
+/* SEARCH：按参考图宽高比在 min_box..max_box 之间取几何级数尺度扫全图。 */
+static void search_global(const struct track_ctx_s *ctx, track_cands_t *list)
+{
+    const float max_px = (float)ctx->cfg.max_box_px;
+    float w = (float)ctx->cfg.min_box_px;
+    for (int guard = 0; guard < 48; guard++) {
+        int bw = (int)(w * 0.5f + 0.5f);
+        int bh = (int)(w / ctx->ref.aspect * 0.5f + 0.5f);
+        if (bw < TRACK_HALF_MIN_BOX) {
+            bw = TRACK_HALF_MIN_BOX;
+        }
+        if (bh < TRACK_HALF_MIN_BOX) {
+            bh = TRACK_HALF_MIN_BOX;
+        }
+        if (bw <= (int)ctx->hw && bh <= (int)ctx->hh) {
+            int step = bw / 4;
+            if (step < 2) {
+                step = 2;
+            }
+            scan_rect(ctx, list, bw, bh, 0, 0, (int)ctx->hw - bw, (int)ctx->hh - bh, step);
+        }
+        if (w >= max_px) {
+            break;
+        }
+        w *= TRACK_SCALE_RATIO;
+        if (w > max_px) {
+            w = max_px;
+        }
+    }
+}
+
+/* TRACK/LOST：只在预测位置附近、半径 local_ratio × 框尺寸内找，
+ * 尺度限制在 0.8..1.25。 */
+static void search_local(const struct track_ctx_s *ctx, float pcx, float pcy, track_cands_t *list)
+{
+    float base_w = ctx->bw;
+    float base_h = ctx->bh;
+    if (base_w < 8.0f) {
+        base_w = 8.0f;
+    }
+    if (base_h < 8.0f) {
+        base_h = 8.0f;
+    }
+
+    int ic = (int)(pcx * 0.5f);
+    int jc = (int)(pcy * 0.5f);
+    if (ic < 0) {
+        ic = 0;
+    } else if (ic > (int)ctx->hw - 1) {
+        ic = (int)ctx->hw - 1;
+    }
+    if (jc < 0) {
+        jc = 0;
+    } else if (jc > (int)ctx->hh - 1) {
+        jc = (int)ctx->hh - 1;
+    }
+    int rx = (int)(ctx->cfg.local_ratio * base_w * 0.5f + 0.5f);
+    int ry = (int)(ctx->cfg.local_ratio * base_h * 0.5f + 0.5f);
+
+    for (int k = 0; k < TRACK_TRACK_SCALES_N; k++) {
+        int bw = (int)(base_w * s_track_scales[k] * 0.5f + 0.5f);
+        int bh = (int)(base_h * s_track_scales[k] * 0.5f + 0.5f);
+        if (bw < TRACK_HALF_MIN_BOX) {
+            bw = TRACK_HALF_MIN_BOX;
+        }
+        if (bh < TRACK_HALF_MIN_BOX) {
+            bh = TRACK_HALF_MIN_BOX;
+        }
+        if (bw > (int)ctx->hw || bh > (int)ctx->hh) {
+            continue;
+        }
+        int xa = ic - rx - bw / 2;
+        int xb = ic + rx - bw / 2;
+        int ya = jc - ry - bh / 2;
+        int yb = jc + ry - bh / 2;
+        if (xa < 0) {
+            xa = 0;
+        }
+        if (ya < 0) {
+            ya = 0;
+        }
+        if (xb > (int)ctx->hw - bw) {
+            xb = (int)ctx->hw - bw;
+        }
+        if (yb > (int)ctx->hh - bh) {
+            yb = (int)ctx->hh - bh;
+        }
+        if (xa > xb || ya > yb) {
+            continue;
+        }
+        int step = bw / 8;
+        if (step < 1) {
+            step = 1;
+        }
+        scan_rect(ctx, list, bw, bh, xa, ya, xb, yb, step);
+    }
+}
+
+/* 粗扫的步长是半个框宽量级，框中心可能偏出好几像素；这里在粗步长范围内
+ * 逐像素再扫一遍，只平移不改尺度。按对比度从高到低处理，细化后与更优候选
+ * 重叠的直接丢掉。 */
+static void refine_cands(const struct track_ctx_s *ctx, track_cands_t *list)
+{
+    for (int i = 0; i < list->n; i++) {
+        track_cand_t *c = &list->c[i];
+        int xa = c->x - c->step;
+        int xb = c->x + c->step;
+        int ya = c->y - c->step;
+        int yb = c->y + c->step;
+        if (xa < 0) {
+            xa = 0;
+        }
+        if (ya < 0) {
+            ya = 0;
+        }
+        if (xb > (int)ctx->hw - c->bw) {
+            xb = (int)ctx->hw - c->bw;
+        }
+        if (yb > (int)ctx->hh - c->bh) {
+            yb = (int)ctx->hh - c->bh;
+        }
+        for (int y = ya; y <= yb; y++) {
+            for (int x = xa; x <= xb; x++) {
+                float v = box_contrast(ctx, x, y, c->bw, c->bh);
+                if (v > c->contrast) {
+                    c->contrast = v;
+                    c->x = (int16_t)x;
+                    c->y = (int16_t)y;
+                }
+            }
+        }
+        for (int j = i + 1; j < list->n; ) {
+            if (cand_overlap(c, &list->c[j])) {
+                for (int k = j; k + 1 < list->n; k++) {
+                    list->c[k] = list->c[k + 1];
+                }
+                list->n--;
+            } else {
+                j++;
+            }
+        }
+    }
+}
+
+/* 把 (x0,y0,cw,ch) 区域按面积平均缩成 24×24 亮度。
+ * 与 track_ref.c 里的同名实现同形（那边源是参考图），改动要同步。 */
+static void resample_lum(const uint8_t *src, int stride, int x0, int y0, int cw, int ch, uint8_t *dst)
+{
+    for (int j = 0; j < TRACK_TPL_SIZE; j++) {
+        int ya = y0 + (j * ch) / TRACK_TPL_SIZE;
+        int yb = y0 + ((j + 1) * ch) / TRACK_TPL_SIZE;
+        if (yb <= ya) {
+            yb = ya + 1;
+        }
+        for (int i = 0; i < TRACK_TPL_SIZE; i++) {
+            int xa = x0 + (i * cw) / TRACK_TPL_SIZE;
+            int xb = x0 + ((i + 1) * cw) / TRACK_TPL_SIZE;
+            if (xb <= xa) {
+                xb = xa + 1;
+            }
+            uint32_t sum = 0;
+            uint32_t n = 0;
+            for (int y = ya; y < yb; y++) {
+                const uint8_t *row = src + (size_t)y * (size_t)stride + (size_t)xa * 2u;
+                for (int x = xa; x < xb; x++) {
+                    sum += patch_luma(row);
+                    row += 2;
+                    n++;
+                }
+            }
+            dst[j * TRACK_TPL_SIZE + i] = (uint8_t)(sum / n);
+        }
+    }
+}
+
+/* 零均值归一化互相关。tpl 已去均值并以 128 为中心，所以直接减 128。
+ * 模板或 patch 没有纹理时返回 0：纯色块和谁都不相关，不能算"匹配"。 */
+static float zncc(const uint8_t *tpl, float tpl_norm, const uint8_t *lum)
+{
+    if (tpl_norm < 1.0f) {
+        return 0.0f;
+    }
+    int32_t sum = 0;
+    for (int i = 0; i < TRACK_TPL_N; i++) {
+        sum += lum[i];
+    }
+    const float mean = (float)sum / (float)TRACK_TPL_N;
+    float num = 0.0f;
+    float den = 0.0f;
+    for (int i = 0; i < TRACK_TPL_N; i++) {
+        float p = (float)lum[i] - mean;
+        num += p * ((float)tpl[i] - 128.0f);
+        den += p * p;
+    }
+    if (den < 1.0f) {
+        return 0.0f;
+    }
+    float v = num / (tpl_norm * sqrtf(den));
+    if (v > 1.0f) {
+        v = 1.0f;
+    } else if (v < -1.0f) {
+        v = -1.0f;
+    }
+    return v;
+}
+
+/* 把候选框（原始分辨率）最近邻抽稀拷进 patch 缓冲，返回拷贝后的尺寸。 */
+static void copy_patch(const struct track_ctx_s *ctx, const uint8_t *rgb565, int x, int y, int w, int h,
+                       int *pw, int *ph)
+{
+    const int fw = (int)ctx->frame_w;
+    const int fh = (int)ctx->frame_h;
+    int sx = (w + TRACK_PATCH_MAX - 1) / TRACK_PATCH_MAX;
+    int sy = (h + TRACK_PATCH_MAX - 1) / TRACK_PATCH_MAX;
+    if (sx < 1) {
+        sx = 1;
+    }
+    if (sy < 1) {
+        sy = 1;
+    }
+    const int nw = (w + sx - 1) / sx;
+    const int nh = (h + sy - 1) / sy;
+
+    for (int j = 0; j < nh; j++) {
+        int yy = y + j * sy;
+        if (yy < 0) {
+            yy = 0;
+        } else if (yy >= fh) {
+            yy = fh - 1;
+        }
+        const uint8_t *row = rgb565 + (size_t)yy * (size_t)fw * 2u;
+        uint8_t *dst = ctx->patch + (size_t)j * TRACK_PATCH_STRIDE;
+        for (int i = 0; i < nw; i++) {
+            int xx = x + i * sx;
+            if (xx < 0) {
+                xx = 0;
+            } else if (xx >= fw) {
+                xx = fw - 1;
+            }
+            const uint8_t *p = row + (size_t)xx * 2u;
+            dst[2 * i] = p[0];
+            dst[2 * i + 1] = p[1];
+        }
+    }
+    *pw = nw;
+    *ph = nh;
+}
+
+/* 候选的窗口反投影均值。积分图是半分辨率的，框换算时取整，差一两像素对
+ * 均值没有可见影响。 */
+static float cand_score(const struct track_ctx_s *ctx, int x, int y, int w, int h)
+{
+    int hw = w / 2;
+    int hh = h / 2;
+    if (hw < TRACK_HALF_MIN_BOX) {
+        hw = TRACK_HALF_MIN_BOX;
+    }
+    if (hh < TRACK_HALF_MIN_BOX) {
+        hh = TRACK_HALF_MIN_BOX;
+    }
+    int hx = x / 2;
+    int hy = y / 2;
+    if (hx > (int)ctx->hw - hw) {
+        hx = (int)ctx->hw - hw;
+    }
+    if (hy > (int)ctx->hh - hh) {
+        hy = (int)ctx->hh - hh;
+    }
+    if (hx < 0) {
+        hx = 0;
+    }
+    if (hy < 0) {
+        hy = 0;
+    }
+    return box_score(ctx, hx, hy, hw, hh);
+}
+
+/* 细搜用的廉价 ZNCC：直接在帧上按 24×24 点采样（最近邻），省掉 patch 拷贝
+ * 和面积平均。峰值位置与精确版一致，精度差半个像素，所以最后要用精确版收口。
+ * 裁剪比例与模板一致（参考图中心 80%）。 */
+static float cand_ncc_fast(const struct track_ctx_s *ctx, const uint8_t *rgb565, int x, int y, int w, int h)
+{
+    const int fw = (int)ctx->frame_w;
+    const int fh = (int)ctx->frame_h;
+    const int x0 = x + w / TRACK_CROP_DIV;
+    const int y0 = y + h / TRACK_CROP_DIV;
+    const int cw = w - 2 * (w / TRACK_CROP_DIV);
+    const int ch = h - 2 * (h / TRACK_CROP_DIV);
+    uint8_t lum[TRACK_TPL_N];
+
+    for (int j = 0; j < TRACK_TPL_SIZE; j++) {
+        int yy = y0 + (j * ch + ch / 2) / TRACK_TPL_SIZE;
+        if (yy < 0) {
+            yy = 0;
+        } else if (yy >= fh) {
+            yy = fh - 1;
+        }
+        const uint8_t *row = rgb565 + (size_t)yy * (size_t)fw * 2u;
+        for (int i = 0; i < TRACK_TPL_SIZE; i++) {
+            int xx = x0 + (i * cw + cw / 2) / TRACK_TPL_SIZE;
+            if (xx < 0) {
+                xx = 0;
+            } else if (xx >= fw) {
+                xx = fw - 1;
+            }
+            lum[j * TRACK_TPL_SIZE + i] = (uint8_t)patch_luma(row + (size_t)xx * 2u);
+        }
+    }
+    return zncc(ctx->ref.tpl, ctx->ref.tpl_norm, lum);
+}
+
+/* 精确 ZNCC：拷进 patch 缓冲再面积平均到 24×24（与模板同一种重采样）。 */
+static float cand_ncc(const struct track_ctx_s *ctx, const uint8_t *rgb565, int x, int y, int w, int h)
+{
+    int pw = 0;
+    int ph = 0;
+    copy_patch(ctx, rgb565, x, y, w, h, &pw, &ph);
+    if (pw < 4 || ph < 4) {
+        return 0.0f;
+    }
+    uint8_t lum[TRACK_TPL_N];
+    const int x0 = pw / TRACK_CROP_DIV;
+    const int y0 = ph / TRACK_CROP_DIV;
+    resample_lum(ctx->patch, TRACK_PATCH_STRIDE, x0, y0, pw - 2 * x0, ph - 2 * y0, lum);
+    return zncc(ctx->ref.tpl, ctx->ref.tpl_norm, lum);
+}
+
+/* 完整验证：窗口均值 + 模板 ZNCC + 颜色直方图交集。 */
+static void verify_cand(const struct track_ctx_s *ctx, const uint8_t *rgb565, track_cand_t *cand)
+{
+    cand->score = cand_score(ctx, cand->x, cand->y, cand->bw, cand->bh);
+
+    int pw = 0;
+    int ph = 0;
+    copy_patch(ctx, rgb565, cand->x, cand->y, cand->bw, cand->bh, &pw, &ph);
+    if (pw < 4 || ph < 4) {
+        cand->ncc = 0.0f;
+        cand->hist = 0.0f;
+        return;
+    }
+    uint8_t lum[TRACK_TPL_N];
+    const int x0 = pw / TRACK_CROP_DIV;
+    const int y0 = ph / TRACK_CROP_DIV;
+    resample_lum(ctx->patch, TRACK_PATCH_STRIDE, x0, y0, pw - 2 * x0, ph - 2 * y0, lum);
+    cand->ncc = zncc(ctx->ref.tpl, ctx->ref.tpl_norm, lum);
+    cand->hist = track_ref_hist_match(&ctx->ref, ctx->patch, (uint16_t)pw, (uint16_t)ph);
+}
+
+/* 在 [−range, +range] 内按 step 扫位置（原始分辨率整像素），ZNCC 最高的留下。 */
+static void search_pos(const struct track_ctx_s *ctx, const uint8_t *rgb565, track_cand_t *cand,
+                       int range, int step, bool fast)
+{
+    const int cx = (int)cand->x + (int)cand->bw / 2;
+    const int cy = (int)cand->y + (int)cand->bh / 2;
+    int bx = cand->x;
+    int by = cand->y;
+    float best = cand->ncc;
+
+    for (int dy = -range; dy <= range; dy += step) {
+        for (int dx = -range; dx <= range; dx += step) {
+            if (dx == 0 && dy == 0) {
+                continue;
+            }
+            int x = cx + dx - (int)cand->bw / 2;
+            int y = cy + dy - (int)cand->bh / 2;
+            if (x < 0) {
+                x = 0;
+            } else if (x > (int)ctx->frame_w - (int)cand->bw) {
+                x = (int)ctx->frame_w - (int)cand->bw;
+            }
+            if (y < 0) {
+                y = 0;
+            } else if (y > (int)ctx->frame_h - (int)cand->bh) {
+                y = (int)ctx->frame_h - (int)cand->bh;
+            }
+            float v = fast ? cand_ncc_fast(ctx, rgb565, x, y, cand->bw, cand->bh)
+                           : cand_ncc(ctx, rgb565, x, y, cand->bw, cand->bh);
+            if (v > best) {
+                best = v;
+                bx = x;
+                by = y;
+            }
+        }
+    }
+    cand->x = (int16_t)bx;
+    cand->y = (int16_t)by;
+    cand->ncc = best;
+}
+
+/* 中心不动，在当前尺度的上下各一档里取 ZNCC 最高的。 */
+static void search_scale(const struct track_ctx_s *ctx, const uint8_t *rgb565, track_cand_t *cand, bool fast)
+{
+    static const float s_factors[4] = { 0.87f, 0.93f, 1.07f, 1.15f };
+    const int cx = (int)cand->x + (int)cand->bw / 2;
+    const int cy = (int)cand->y + (int)cand->bh / 2;
+    const int w0 = cand->bw;
+    const int h0 = cand->bh;
+    int bw = w0;
+    int bh = h0;
+    int bx = cand->x;
+    int by = cand->y;
+    float best = cand->ncc;
+
+    for (int k = 0; k < 4; k++) {
+        int w = (int)((float)w0 * s_factors[k] + 0.5f);
+        int h = (int)((float)h0 * s_factors[k] + 0.5f);
+        if (w < 4 || h < 4 || w > (int)ctx->frame_w || h > (int)ctx->frame_h) {
+            continue;
+        }
+        int x = cx - w / 2;
+        int y = cy - h / 2;
+        if (x < 0) {
+            x = 0;
+        } else if (x > (int)ctx->frame_w - w) {
+            x = (int)ctx->frame_w - w;
+        }
+        if (y < 0) {
+            y = 0;
+        } else if (y > (int)ctx->frame_h - h) {
+            y = (int)ctx->frame_h - h;
+        }
+        float v = fast ? cand_ncc_fast(ctx, rgb565, x, y, w, h)
+                       : cand_ncc(ctx, rgb565, x, y, w, h);
+        if (v > best) {
+            best = v;
+            bw = w;
+            bh = h;
+            bx = x;
+            by = y;
+        }
+    }
+    cand->x = (int16_t)bx;
+    cand->y = (int16_t)by;
+    cand->bw = (int16_t)bw;
+    cand->bh = (int16_t)bh;
+    cand->ncc = best;
+}
+
+/* 位置和尺度一起定：五个尺度各扫一遍位置，取 ZNCC 最高的组合。
+ * 两者是耦合的——尺度一变，条带相对框中心的偏移跟着变，先定位置再定尺度
+ * 会卡在"位置按旧尺度对准"的局部最优里。
+ * 位置步长随框尺寸放大：大框上偏移 2px 对 ZNCC 几乎没有影响，扫得再细
+ * 也是白费。 */
+static void search_scale_pos(const struct track_ctx_s *ctx, const uint8_t *rgb565, track_cand_t *cand,
+                             int range, int step)
+{
+    static const float s_factors[5] = { 1.00f, 0.87f, 0.93f, 1.07f, 1.15f };
+    const int cx = (int)cand->x + (int)cand->bw / 2;
+    const int cy = (int)cand->y + (int)cand->bh / 2;
+    const int w0 = cand->bw;
+    const int h0 = cand->bh;
+    const int kmax = range / step;
+    int bx = cand->x;
+    int by = cand->y;
+    int bw = w0;
+    int bh = h0;
+    float best = cand_ncc_fast(ctx, rgb565, cand->x, cand->y, w0, h0);
+
+    for (int k = 0; k < 5; k++) {
+        int w = (int)((float)w0 * s_factors[k] + 0.5f);
+        int h = (int)((float)h0 * s_factors[k] + 0.5f);
+        if (w < 4 || h < 4 || w > (int)ctx->frame_w || h > (int)ctx->frame_h) {
+            continue;
+        }
+        for (int ky = -kmax; ky <= kmax; ky++) {
+            for (int kx = -kmax; kx <= kmax; kx++) {
+                if (k == 0 && kx == 0 && ky == 0) {
+                    continue; /* 起点已经算过 */
+                }
+                int x = cx + kx * step - w / 2;
+                int y = cy + ky * step - h / 2;
+                if (x < 0) {
+                    x = 0;
+                } else if (x > (int)ctx->frame_w - w) {
+                    x = (int)ctx->frame_w - w;
+                }
+                if (y < 0) {
+                    y = 0;
+                } else if (y > (int)ctx->frame_h - h) {
+                    y = (int)ctx->frame_h - h;
+                }
+                float v = cand_ncc_fast(ctx, rgb565, x, y, w, h);
+                if (v > best) {
+                    best = v;
+                    bx = x;
+                    by = y;
+                    bw = w;
+                    bh = h;
+                }
+            }
+        }
+    }
+    cand->x = (int16_t)bx;
+    cand->y = (int16_t)by;
+    cand->bw = (int16_t)bw;
+    cand->bh = (int16_t)bh;
+    cand->ncc = best;
+}
+
+/* 位置 + 尺度细化。
+ * 反投影只认颜色：分不出"参考图自带的背景边角"和"画面背景"，对比度最优的
+ * 框会系统性偏小一档，中心也只准到半分辨率网格的 2px；模板 ZNCC 对这两样
+ * 都敏感（白条错开 2px 就掉到 0.5 以下），用它把框拉回参考图的构图。
+ * 搜索范围按框尺寸放大：用户裁图时目标未必正好居中。 */
+static void refine_local(const struct track_ctx_s *ctx, const uint8_t *rgb565, track_cand_t *cand)
+{
+    int range = (int)cand->bw / 8;
+    if (range < 4) {
+        range = 4;
+    } else if (range > 16) {
+        range = 16;
+    }
+    int step = ((int)cand->bw / 16) & ~1;
+    if (step < 2) {
+        step = 2;
+    }
+
+    search_scale_pos(ctx, rgb565, cand, range, step);
+    search_pos(ctx, rgb565, cand, 1, 1, true);
+    /* 尺度再走两轮：跟踪态里对比度常把框缩到 0.8 倍，一轮只够拉回 1.15 倍。 */
+    search_scale(ctx, rgb565, cand, true);
+    search_scale(ctx, rgb565, cand, true);
+    /* 廉价采样差半个像素，用精确版再收一次口。 */
+    cand->ncc = cand_ncc(ctx, rgb565, cand->x, cand->y, cand->bw, cand->bh);
+    search_pos(ctx, rgb565, cand, 1, 1, false);
+}
+
+/* 通过全部门限的候选才有质量分，否则返回 -1。 */
+static float cand_quality(const track_cand_t *cand, float thr_score, float thr_ncc, float thr_hist)
+{
+    if (cand->score < thr_score || cand->ncc < thr_ncc || cand->hist < thr_hist) {
+        return -1.0f;
+    }
+    return cand->ncc + cand->hist + cand->score;
+}
+
+/* α-β 滤波：预测 → 与测量比 → 修位置和速度。尺寸也走同一套，免得框大小
+ * 跟着逐帧测量抖。dt 不可信时不外推、直接取测量并清零速度，否则旧速度会
+ * 被带到下一帧，框直接飞出去。 */
+static void filter_update(struct track_ctx_s *ctx, float mx, float my, float mw, float mh, uint32_t now_ms)
+{
+    if (!ctx->f_init) {
+        ctx->cx = mx;
+        ctx->cy = my;
+        ctx->bw = mw;
+        ctx->bh = mh;
+        ctx->vx = ctx->vy = ctx->vw = ctx->vh = 0.0f;
+        ctx->last_ms = now_ms;
+        ctx->f_init = true;
+        return;
+    }
+
+    const uint32_t dms = now_ms - ctx->last_ms;
+    ctx->last_ms = now_ms;
+    if (dms == 0u || dms > TRACK_MAX_DT_MS) {
+        ctx->cx = mx;
+        ctx->cy = my;
+        ctx->bw = mw;
+        ctx->bh = mh;
+        ctx->vx = ctx->vy = ctx->vw = ctx->vh = 0.0f;
+        return;
+    }
+
+    const float dt = (float)dms / 1000.0f;
+    const float a = ctx->cfg.alpha;
+    const float b = ctx->cfg.beta;
+    const float px = ctx->cx + ctx->vx * dt;
+    const float py = ctx->cy + ctx->vy * dt;
+    const float pw = ctx->bw + ctx->vw * dt;
+    const float ph = ctx->bh + ctx->vh * dt;
+    const float rx = mx - px;
+    const float ry = my - py;
+    const float rw = mw - pw;
+    const float rh = mh - ph;
+    ctx->cx = px + a * rx;
+    ctx->cy = py + a * ry;
+    ctx->bw = pw + a * rw;
+    ctx->bh = ph + a * rh;
+    ctx->vx += b * rx / dt;
+    ctx->vy += b * ry / dt;
+    ctx->vw += b * rw / dt;
+    ctx->vh += b * rh / dt;
+}
+
+esp_err_t track_process(track_ctx_t *ctx, const uint8_t *rgb565, uint16_t w, uint16_t h,
+                        uint32_t seq, uint32_t now_ms, track_result_t *out)
+{
+    if (ctx == NULL || rgb565 == NULL || out == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (w != ctx->frame_w || h != ctx->frame_h) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    out->state = ctx->state;
+    out->valid = false;
+    out->cx = ctx->cx;
+    out->cy = ctx->cy;
+    out->w = ctx->bw;
+    out->h = ctx->bh;
+    out->vx = ctx->vx;
+    out->vy = ctx->vy;
+    out->score = 0.0f;
+    out->ncc = 0.0f;
+    out->hist = 0.0f;
+    out->lost_frames = ctx->lost_frames;
+    out->seq = seq;
+
+    if (!ctx->has_ref || ctx->state == TRACK_STATE_IDLE) {
+        out->state = TRACK_STATE_IDLE;
+        return ESP_OK;
+    }
+
+    const track_cfg_t *cfg = &ctx->cfg;
+    const bool global = (ctx->state == TRACK_STATE_SEARCH);
+
+    build_integral(ctx, rgb565);
+
+    track_cands_t cands;
+    cands.n = 0;
+    if (global) {
+        search_global(ctx, &cands);
+    } else {
+        /* 预测位置 = 上一中心 + 速度 × dt；dt 不可信时退回上一中心。 */
+        float pcx = ctx->cx;
+        float pcy = ctx->cy;
+        const uint32_t dms = now_ms - ctx->last_ms;
+        if (dms > 0u && dms <= TRACK_MAX_DT_MS) {
+            const float dt = (float)dms / 1000.0f;
+            pcx += ctx->vx * dt;
+            pcy += ctx->vy * dt;
+        }
+        search_local(ctx, pcx, pcy, &cands);
+    }
+    refine_cands(ctx, &cands);
+    /* 粗扫在半分辨率网格上结束，之后的验证与细化都按原始分辨率整像素做：
+     * 2px 的网格粒度对 ZNCC 太粗。 */
+    for (int i = 0; i < cands.n; i++) {
+        cands.c[i].x = (int16_t)(cands.c[i].x * 2);
+        cands.c[i].y = (int16_t)(cands.c[i].y * 2);
+        cands.c[i].bw = (int16_t)(cands.c[i].bw * 2);
+        cands.c[i].bh = (int16_t)(cands.c[i].bh * 2);
+    }
+
+    const float thr_score = global ? cfg->score_thr : cfg->score_thr_track;
+    const float thr_ncc = global ? cfg->ncc_thr : cfg->ncc_thr_track;
+    const float thr_hist = global ? cfg->hist_thr : cfg->hist_thr_track;
+    int best = -1;
+    float best_q = 0.0f;
+    for (int i = 0; i < cands.n; i++) {
+        track_cand_t *cand = &cands.c[i];
+        verify_cand(ctx, rgb565, cand);
+        /* 颜色门限都过不了的候选（多半是背景）不必细搜。 */
+        if (cand->score >= thr_score) {
+            refine_local(ctx, rgb565, cand);
+            verify_cand(ctx, rgb565, cand);
+        }
+        const float q = cand_quality(cand, thr_score, thr_ncc, thr_hist);
+        if (q < 0.0f) {
+            continue;
+        }
+        if (best < 0 || q > best_q) {
+            best = i;
+            best_q = q;
+        }
+    }
+
+    if (best >= 0) {
+        const track_cand_t *cand = &cands.c[best];
+        out->score = cand->score;
+        out->ncc = cand->ncc;
+        out->hist = cand->hist;
+        filter_update(ctx, (float)cand->x + (float)cand->bw * 0.5f,
+                      (float)cand->y + (float)cand->bh * 0.5f,
+                      (float)cand->bw, (float)cand->bh, now_ms);
+        if (global) {
+            if (ctx->lock_count < 255u) {
+                ctx->lock_count++;
+            }
+            if (ctx->lock_count >= cfg->lock_frames) {
+                ctx->state = TRACK_STATE_TRACK;
+                ctx->lost_frames = 0;
+            }
+        } else {
+            ctx->state = TRACK_STATE_TRACK;
+            ctx->lost_frames = 0;
+        }
+    } else {
+        /* 没命中也把最像的那个候选的分数报出去，上层调门限时看得到差距。 */
+        if (cands.n > 0) {
+            out->score = cands.c[0].score;
+            out->ncc = cands.c[0].ncc;
+            out->hist = cands.c[0].hist;
+        }
+        if (global) {
+            ctx->lock_count = 0;
+        } else {
+            ctx->lost_frames++;
+            if (ctx->lost_frames >= cfg->lost_grace) {
+                /* 宽限期满了：退回全局搜索。滤波器作废，下次命中重新起算，
+                 * 免得拿丢失前的旧速度去外推。 */
+                ctx->state = TRACK_STATE_SEARCH;
+                ctx->lock_count = 0;
+                ctx->lost_frames = 0;
+                ctx->f_init = false;
+            } else {
+                ctx->state = TRACK_STATE_LOST;
+            }
+        }
+    }
+
+    out->state = ctx->state;
+    out->valid = (ctx->state == TRACK_STATE_TRACK);
+    out->cx = ctx->cx;
+    out->cy = ctx->cy;
+    out->w = ctx->bw;
+    out->h = ctx->bh;
+    out->vx = ctx->vx;
+    out->vy = ctx->vy;
+    out->lost_frames = ctx->lost_frames;
+    return ESP_OK;
+}

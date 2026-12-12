@@ -17,10 +17,12 @@
  * 任务表（优先/栈/核心见 wheel_config.h；固化进项目 CLAUDE.md）：
  *   sampler_task     Core0 22 3072  50ms 采样 + 舵机控制链
  *   ws_push_task     Core0 15 8192  100ms 推遥测帧
+ *   track_task       Core0  4 8192  物体跟随：原始帧 → 跟踪 → 带框预览 → 云台目标角
  *   httpd server     Core1  5 8192  事件驱动
  *   cam_publish_task Core1  6 6144  相机 init/deinit/取帧/预览计时
  *   cam_stream_task  Core1  5 4096  /cam/stream 的 MJPEG 发送
  */
+#include <stdio.h>
 #include <string.h>
 
 #include "driver/gpio.h"
@@ -38,6 +40,7 @@
 #include "bench_http_server.h"
 #include "bench_log.h"
 #include "bench_ota.h"
+#include "bench_track.h"
 #include "config_store.h"
 #include "rc_capture.h"
 #include "rc_input.h"
@@ -72,6 +75,9 @@ static servo_auto_render_state_t s_servo_auto_disp; /* 采样任务写、ws_push
 static bool s_servo_auto_sim_ready;  /* 模型是否已建立时间基准（首次进入模拟） */
 static bool s_servo_auto_sim_active; /* 上一拍走的是模拟模型：只在切换沿停波 */
 static bool s_servo_auto_ledc_failed; /* 初始化失败过：不每 50ms 重试刷日志 */
+/* 上一拍的跟随来源。0xFF = 还没有上一拍：上电第一拍输出快照还是全 0，
+ * 不能拿它反算"当前舵机角度"去接管。 */
+static uint8_t s_auto_src_prev = 0xFF;
 static strategy_config_t s_strat_cfg; /* 采样任务专用，不跨任务共享 */
 static servo_render_state_t s_servo_disp; /* 采样任务写、ws_push 读（同 disp 约定） */
 
@@ -509,16 +515,56 @@ static uint32_t servo_auto_out_us(int ch, float angle_deg)
     return (uint32_t)us;
 }
 
-/* 每拍推进：目标 = 中立位 + 姿态偏转；没有有效姿态帧（未校准、校准中、
- * 超时）一律回中立位——C3 掉线时舵机不能停在最后一个角度上。
+/* servo_auto_out_us 的逆映射：上一拍输出脉宽 → 当时对应的偏转角。舵机不回传
+ * 位置，这是能拿到的最好估计（模拟模式下是模型的当前脉宽，LEDC 下是指令值）。 */
+static float servo_auto_angle_from_us(int ch, float out_us)
+{
+    float us = out_us;
+    if (s_cfg.servo_auto_invert[ch]) {
+        us = (float)((int32_t)SERVO_ACT_MIN_US + (int32_t)SERVO_ACT_MAX_US) - us;
+    }
+    float ratio = (us - (float)s_cfg.servo_auto_neutral_us[ch]) / (float)WHEEL_SERVO_AUTO_TRAVEL_US;
+    if (ratio > 1.0f) {
+        ratio = 1.0f;
+    } else if (ratio < -1.0f) {
+        ratio = -1.0f;
+    }
+    return ratio * WHEEL_SERVO_AUTO_MAX_DEG;
+}
+
+/* 每拍推进：目标角按 auto_src 三选一——
+ *   IMU（默认）：中立位 + 姿态偏转，没有有效姿态帧（未校准、校准中、超时）
+ *   一律回中立位——C3 掉线时舵机不能停在最后一个角度上；
+ *   物体跟随：直接取 track 任务给的 track_ctl 输出（无效/丢失时由它自己保持角度，
+ *   这里不另写一套回中逻辑）；
+ *   关闭：两路回中立位。
  * 执行器按 servo_auto_sim 二选一，初始化/停波/写寄存器全落在采样任务上下文。 */
 static void servo_auto_step(uint32_t now_ms)
 {
-    telem_imu_view_t imu;
-    bool imu_ok = wheel_bench_get_imu(&imu) && imu.valid && !imu.calibrating &&
-                  (uint32_t)(now_ms - imu.rx_ms) <= WHEEL_IMU_TIMEOUT_MS;
-    float yaw = imu_ok ? imu.yaw_deg : 0.0f;
-    float pitch = imu_ok ? imu.pitch_deg : 0.0f;
+    float yaw = 0.0f;
+    float pitch = 0.0f;
+
+    /* 跟随来源刚切到物体跟随时，让 track_ctl 从当前舵机角度接着积分。不接管的话
+     * 它从 0 起算，云台会先回中立位再积分（跳变）。 */
+    if (s_auto_src_prev != 0xFF && s_cfg.auto_src == CFG_AUTO_SRC_TRACK &&
+        s_auto_src_prev != CFG_AUTO_SRC_TRACK) {
+        bench_track_ctl_takeover(servo_auto_angle_from_us(0, s_servo_auto_disp.ch[0].cur_us),
+                                 servo_auto_angle_from_us(1, s_servo_auto_disp.ch[1].cur_us));
+    }
+    s_auto_src_prev = s_cfg.auto_src;
+
+    if (s_cfg.auto_src == CFG_AUTO_SRC_TRACK) {
+        bench_track_status_t trk;
+        bench_track_get_status(&trk);
+        yaw = trk.yaw;
+        pitch = trk.pitch;
+    } else if (s_cfg.auto_src != CFG_AUTO_SRC_OFF) {
+        telem_imu_view_t imu;
+        bool imu_ok = wheel_bench_get_imu(&imu) && imu.valid && !imu.calibrating &&
+                      (uint32_t)(now_ms - imu.rx_ms) <= WHEEL_IMU_TIMEOUT_MS;
+        yaw = imu_ok ? imu.yaw_deg : 0.0f;
+        pitch = imu_ok ? imu.pitch_deg : 0.0f;
+    }
 
     uint32_t target[SERVO_LEDC_AUTO_CHANNELS];
     target[0] = servo_auto_out_us(0, yaw);   /* 左右旋转 → GPIO2 */
@@ -600,6 +646,80 @@ static const telem_collector_ops_t s_servo_auto_ops = {
     .init = NULL,
     .sample = NULL,
     .render = servo_auto_collector_render,
+    .reset_baseline = NULL,
+};
+
+/* ---- 物体跟随（track 任务推进状态，采集器只负责渲染） ---- */
+
+static const char *track_state_str(track_state_t st)
+{
+    switch (st) {
+    case TRACK_STATE_SEARCH:
+        return "search";
+    case TRACK_STATE_TRACK:
+        return "track";
+    case TRACK_STATE_LOST:
+        return "lost";
+    case TRACK_STATE_IDLE:
+    default:
+        return "idle";
+    }
+}
+
+static esp_err_t track_collector_render(void *ctx, char *buf, size_t len, size_t *used)
+{
+    (void)ctx;
+    if (buf == NULL || used == NULL || len == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    bench_track_status_t st;
+    bench_track_get_status(&st);
+
+    size_t off = 0;
+
+#define RENDER_SNPRINTF(...) do { \
+        int n_ = snprintf((buf) + off, (len) - off, __VA_ARGS__); \
+        if (n_ < 0 || (size_t)n_ >= (len) - off) { return ESP_ERR_INVALID_SIZE; } \
+        off += (size_t)n_; \
+    } while (0)
+
+    /* cfg 子对象是给设置页回显用的：tracker 块在就在，不必再单开一个接口 */
+    RENDER_SNPRINTF("{\"type\":\"tracker\",\"enabled\":%s,\"has_ref\":%s,\"state\":\"%s\","
+                    "\"cx\":%.1f,\"cy\":%.1f,\"w\":%.1f,\"h\":%.1f,"
+                    "\"score\":%.2f,\"ncc\":%.2f,\"hist\":%.2f,"
+                    "\"vx\":%.1f,\"vy\":%.1f,\"fps\":%.1f,\"lost\":%lu,\"drops\":%lu,"
+                    "\"yaw\":%.1f,\"pitch\":%.1f,\"ref_w\":%u,\"ref_h\":%u,"
+                    "\"distinct\":%.2f,\"err\":\"%s\","
+                    "\"cfg\":{\"auto_src\":%u,\"track_fov_deg\":%.1f,\"track_kp\":%.2f,"
+                    "\"track_kd\":%.2f,\"track_max_rate\":%.1f,\"track_deadband_px\":%.1f,"
+                    "\"track_score_thr\":%.2f,\"track_ncc_thr\":%.2f,\"track_stream_div\":%u}}",
+                    st.enabled ? "true" : "false", st.has_ref ? "true" : "false",
+                    track_state_str(st.state),
+                    (double)st.cx, (double)st.cy, (double)st.w, (double)st.h,
+                    (double)st.score, (double)st.ncc, (double)st.hist,
+                    (double)st.vx, (double)st.vy, (double)st.fps,
+                    (unsigned long)st.lost, (unsigned long)st.drops,
+                    (double)st.yaw, (double)st.pitch,
+                    (unsigned)st.ref_w, (unsigned)st.ref_h, (double)st.distinct, st.err,
+                    (unsigned)s_cfg.auto_src, (double)s_cfg.track_fov_deg,
+                    (double)s_cfg.track_kp, (double)s_cfg.track_kd,
+                    (double)s_cfg.track_max_rate, (double)s_cfg.track_deadband_px,
+                    (double)s_cfg.track_score_thr, (double)s_cfg.track_ncc_thr,
+                    (unsigned)s_cfg.track_stream_div);
+
+#undef RENDER_SNPRINTF
+
+    buf[off] = '\0';
+    *used = off;
+    return ESP_OK;
+}
+
+static const telem_collector_ops_t s_track_ops = {
+    .type = TELEM_TYPE_TRACK,
+    .init = NULL,
+    .sample = NULL,
+    .render = track_collector_render,
     .reset_baseline = NULL,
 };
 
@@ -803,6 +923,12 @@ void app_main(void)
              (unsigned long)cfg.cam_policy, (unsigned long)cfg.cam_res,
              (unsigned long)cfg.cam_quality, (unsigned long)cfg.cam_fps_cap,
              (unsigned long)cfg.overlay_mask);
+    ESP_LOGI(TAG, "track: auto_src=%u fov=%.0f kp=%.2f kd=%.2f rate=%.0f deadband=%.0f "
+                  "score=%.2f ncc=%.2f div=%u",
+             (unsigned)cfg.auto_src, (double)cfg.track_fov_deg, (double)cfg.track_kp,
+             (double)cfg.track_kd, (double)cfg.track_max_rate,
+             (double)cfg.track_deadband_px, (double)cfg.track_score_thr,
+             (double)cfg.track_ncc_thr, (unsigned)cfg.track_stream_div);
 
     /* collector 配置快照 */
     for (int i = 0; i < WHEEL_COUNT; i++) {
@@ -843,11 +969,20 @@ void app_main(void)
     ESP_LOGI(TAG, "rc collector register: %d", e);
     e = telem_register(&s_servo_auto_ops, NULL);
     ESP_LOGI(TAG, "servo_auto collector register: %d", e);
+    e = telem_register(&s_track_ops, NULL);
+    ESP_LOGI(TAG, "track collector register: %d", e);
 
     wifi_ap_start();
 
     /* 相机服务先于 httpd 起来：httpd 一开就可能收到 /cam/stream。 */
     ESP_ERROR_CHECK(bench_cam_start(&s_cfg, s_cfg_mutex));
+
+    /* 物体跟随任务：与相机同批起来（它只通过 bench_cam 的原始帧 API 取帧）。
+     * 起不来只降级——云台照旧跟 IMU，页面从 tracker 块缺失能看出来。 */
+    esp_err_t track_err = bench_track_start(&s_cfg, s_cfg_mutex);
+    if (track_err != ESP_OK) {
+        ESP_LOGE(TAG, "track 任务启动失败: %s", esp_err_to_name(track_err));
+    }
 
     bench_server_ctx_t ctx = {
         .cfg = &s_cfg,

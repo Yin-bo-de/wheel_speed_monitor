@@ -62,6 +62,12 @@ extern "C" {
 #define WHEEL_CAM_STREAM_PRIO 5
 #define WHEEL_CAM_STREAM_STACK 4096
 
+/* 物体跟随任务：重逻辑留 Core0，优先级低于采样（不抢 50ms 节拍）。
+ * 栈 8192：track_process / track_ref_build 的工作数组在栈上，fmt2jpg 走堆。 */
+#define WHEEL_TRACK_CORE 0
+#define WHEEL_TRACK_PRIO 4
+#define WHEEL_TRACK_STACK 8192
+
 /* 队列（全静态内容，OOM 豁免：定长小结构） */
 #define WHEEL_RAW_Q_LEN 4
 #define WHEEL_TELE_Q_LEN 4

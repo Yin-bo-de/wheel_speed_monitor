@@ -68,6 +68,17 @@ void cfg_params_default(cfg_params_t *cfg)
     cfg->cam_quality = 12;
     cfg->cam_fps_cap = 15; /* 采集和发送共用；网络差时服务端会临时下调 */
     cfg->overlay_mask = CFG_CAM_OVERLAY_ALL;
+
+    /* 物体跟随默认不接管云台：升级上来的固件行为不变，用户显式选了才切。 */
+    cfg->auto_src = CFG_AUTO_SRC_IMU;
+    cfg->track_fov_deg = 65.0f;
+    cfg->track_kp = 2.0f;
+    cfg->track_kd = 0.1f;
+    cfg->track_max_rate = 60.0f;
+    cfg->track_deadband_px = 6.0f;
+    cfg->track_score_thr = 0.35f;
+    cfg->track_ncc_thr = 0.55f;
+    cfg->track_stream_div = 2;
 }
 
 /* 脉宽数组（两档与手动目标同量程）：逐元素判边界，前后轴互不牵连——
@@ -214,6 +225,47 @@ esp_err_t cfg_params_validate(const cfg_params_t *cfg, const char *field)
                 cfg->servo_auto_neutral_us[i] > CFG_SERVO_AUTO_US_MAX) {
                 return ESP_ERR_INVALID_ARG;
             }
+        }
+    } else if (strcmp(field, "auto_src") == 0) {
+        if (cfg->auto_src > CFG_AUTO_SRC_OFF) {
+            return ESP_ERR_INVALID_ARG;
+        }
+    } else if (strcmp(field, "track_fov_deg") == 0) {
+        if (cfg->track_fov_deg < CFG_TRACK_FOV_MIN || cfg->track_fov_deg > CFG_TRACK_FOV_MAX) {
+            return ESP_ERR_INVALID_ARG;
+        }
+    } else if (strcmp(field, "track_kp") == 0) {
+        if (cfg->track_kp < CFG_TRACK_KP_MIN || cfg->track_kp > CFG_TRACK_KP_MAX) {
+            return ESP_ERR_INVALID_ARG;
+        }
+    } else if (strcmp(field, "track_kd") == 0) {
+        if (cfg->track_kd < CFG_TRACK_KD_MIN || cfg->track_kd > CFG_TRACK_KD_MAX) {
+            return ESP_ERR_INVALID_ARG;
+        }
+    } else if (strcmp(field, "track_max_rate") == 0) {
+        if (cfg->track_max_rate < CFG_TRACK_MAX_RATE_MIN ||
+            cfg->track_max_rate > CFG_TRACK_MAX_RATE_MAX) {
+            return ESP_ERR_INVALID_ARG;
+        }
+    } else if (strcmp(field, "track_deadband_px") == 0) {
+        if (cfg->track_deadband_px < CFG_TRACK_DEADBAND_MIN ||
+            cfg->track_deadband_px > CFG_TRACK_DEADBAND_MAX) {
+            return ESP_ERR_INVALID_ARG;
+        }
+    } else if (strcmp(field, "track_score_thr") == 0) {
+        if (cfg->track_score_thr < CFG_TRACK_SCORE_THR_MIN ||
+            cfg->track_score_thr > CFG_TRACK_SCORE_THR_MAX) {
+            return ESP_ERR_INVALID_ARG;
+        }
+    } else if (strcmp(field, "track_ncc_thr") == 0) {
+        if (cfg->track_ncc_thr < CFG_TRACK_NCC_THR_MIN ||
+            cfg->track_ncc_thr > CFG_TRACK_NCC_THR_MAX) {
+            return ESP_ERR_INVALID_ARG;
+        }
+    } else if (strcmp(field, "track_stream_div") == 0) {
+        if (cfg->track_stream_div < CFG_TRACK_STREAM_DIV_MIN ||
+            cfg->track_stream_div > CFG_TRACK_STREAM_DIV_MAX) {
+            return ESP_ERR_INVALID_ARG;
         }
     }
     /* en/sim/sim_rpm/servo_en 为 bool 数组，JSON 解析层负责类型约束 */
@@ -484,6 +536,37 @@ static void unpack_v9_segment(const uint8_t *buf, cfg_params_t *out)
     }
 }
 
+/* ---- v10 段（136..167）：物体跟随 ----
+ * 追加在 v9 段之后，旧段偏移一个字节都不动：旧固件写的 blob 照常解出，
+ * 物体跟随取默认（auto_src=IMU，升级后云台行为不变）。 */
+
+static void pack_v10_segment(const cfg_params_t *cfg, uint8_t *buf)
+{
+    buf[136] = cfg->auto_src;
+    buf[137] = cfg->track_stream_div;
+    /* 138..139 保留 */
+    memcpy(buf + 140, &cfg->track_fov_deg, 4);
+    memcpy(buf + 144, &cfg->track_kp, 4);
+    memcpy(buf + 148, &cfg->track_kd, 4);
+    memcpy(buf + 152, &cfg->track_max_rate, 4);
+    memcpy(buf + 156, &cfg->track_deadband_px, 4);
+    memcpy(buf + 160, &cfg->track_score_thr, 4);
+    memcpy(buf + 164, &cfg->track_ncc_thr, 4);
+}
+
+static void unpack_v10_segment(const uint8_t *buf, cfg_params_t *out)
+{
+    out->auto_src = buf[136];
+    out->track_stream_div = buf[137];
+    memcpy(&out->track_fov_deg, buf + 140, 4);
+    memcpy(&out->track_kp, buf + 144, 4);
+    memcpy(&out->track_kd, buf + 148, 4);
+    memcpy(&out->track_max_rate, buf + 152, 4);
+    memcpy(&out->track_deadband_px, buf + 156, 4);
+    memcpy(&out->track_score_thr, buf + 160, 4);
+    memcpy(&out->track_ncc_thr, buf + 164, 4);
+}
+
 esp_err_t cfg_params_pack(const cfg_params_t *cfg, uint8_t *buf, size_t len)
 {
     if (cfg == NULL || buf == NULL || len < CFG_PARAMS_BLOB_SIZE) {
@@ -498,6 +581,7 @@ esp_err_t cfg_params_pack(const cfg_params_t *cfg, uint8_t *buf, size_t len)
     pack_v7_segment(cfg, buf);
     pack_v8_segment(cfg, buf);
     pack_v9_segment(cfg, buf);
+    pack_v10_segment(cfg, buf);
     return ESP_OK;
 }
 
@@ -589,6 +673,20 @@ esp_err_t cfg_params_unpack(const uint8_t *buf, size_t len, cfg_params_t *out)
         unpack_v8_segment(buf, out);
         return ESP_OK; /* 自控舵机保持默认；上层随后回写 v9 */
     }
+    if (buf[0] == CFG_PARAMS_BLOB_VERSION_9) {
+        if (len < CFG_PARAMS_BLOB_SIZE_V9) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        unpack_v1_segment(buf, out);
+        unpack_v3_segment(buf, out);
+        unpack_v4_segment(buf, out);
+        unpack_v5_segment(buf, out);
+        unpack_v6_segment(buf, out);
+        unpack_v7_segment(buf, out);
+        unpack_v8_segment(buf, out);
+        unpack_v9_segment(buf, out);
+        return ESP_OK; /* 物体跟随保持默认（auto_src=IMU）；上层随后回写 v10 */
+    }
     if (buf[0] == CFG_PARAMS_BLOB_VERSION) {
         if (len < CFG_PARAMS_BLOB_SIZE) {
             return ESP_ERR_INVALID_ARG;
@@ -601,6 +699,7 @@ esp_err_t cfg_params_unpack(const uint8_t *buf, size_t len, cfg_params_t *out)
         unpack_v7_segment(buf, out);
         unpack_v8_segment(buf, out);
         unpack_v9_segment(buf, out);
+        unpack_v10_segment(buf, out);
         return ESP_OK;
     }
     return ESP_ERR_INVALID_VERSION;

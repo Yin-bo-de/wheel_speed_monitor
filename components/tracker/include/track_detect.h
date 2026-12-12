@@ -1,0 +1,92 @@
+/*
+ * track_detect：单帧检测 + 跟踪状态机（纯 C，无 IDF 依赖，宿主机可测）。
+ *
+ * 流程：半分辨率隔点反投影 → 积分图（任意窗口均值 O(1)）→ 搜索候选框
+ * （SEARCH 全图多尺度，TRACK/LOST 只在预测位置附近）→ 原始分辨率上用
+ * 模板 ZNCC + 颜色直方图交集验证 → α-β 滤波输出平滑框和像素速度。
+ *
+ * 组件内部不做任何动态分配：工作内存全部来自 track_init 给的 mem 块
+ * （固件里放 PSRAM，宿主机测试用 malloc），用 track_ctx_size 问大小。
+ *
+ * 像素格式同 track_ref.h：RGB565，小端 uint16（r5g6b5），byte0 是低字节。
+ */
+#ifndef TRACK_DETECT_H
+#define TRACK_DETECT_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "esp_err.h"
+#include "track_ref.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum {
+    TRACK_STATE_IDLE = 0,   /* 没有参考图 */
+    TRACK_STATE_SEARCH,     /* 全局搜索 */
+    TRACK_STATE_TRACK,      /* 锁定跟踪 */
+    TRACK_STATE_LOST,       /* 丢失（宽限期内） */
+} track_state_t;
+
+typedef struct {
+    float    score_thr;       /* 搜索态：窗口反投影均值门限 0..1 */
+    float    score_thr_track; /* 跟踪态放宽门限 */
+    float    ncc_thr;         /* 搜索态：模板 ZNCC 门限 */
+    float    ncc_thr_track;   /* 跟踪态 ZNCC 门限 */
+    float    hist_thr;        /* 搜索态：颜色直方图匹配门限 */
+    float    hist_thr_track;  /* 跟踪态门限 */
+    uint16_t min_box_px;      /* 搜索态最小框边长（原始分辨率像素） */
+    uint16_t max_box_px;      /* 搜索态最大框边长 */
+    uint8_t  lock_frames;     /* 连续命中多少帧才进入 TRACK */
+    uint8_t  lost_grace;      /* 连续丢失多少帧后退出 TRACK */
+    float    local_ratio;     /* 跟踪态搜索半径 = local_ratio × 框尺寸 */
+    float    alpha;           /* α-β 滤波位置增益 */
+    float    beta;            /* α-β 滤波速度增益 */
+} track_cfg_t;
+
+typedef struct {
+    track_state_t state;
+    bool          valid;       /* 框是否可用（TRACK 时为 true） */
+    float         cx, cy, w, h;/* 平滑后的框，原始分辨率像素坐标 */
+    float         vx, vy;      /* 像素速度 px/s */
+    float         score;       /* 窗口反投影均值 0..1 */
+    float         ncc;         /* 模板 ZNCC，-1..1 */
+    float         hist;        /* 直方图匹配 0..1 */
+    uint32_t      seq;         /* 对应输入帧序号 */
+    uint32_t      lost_frames; /* 连续丢失帧数 */
+    uint32_t      proc_us;     /* 由调用方填写，组件不动它 */
+} track_result_t;
+
+typedef struct track_ctx_s track_ctx_t;   /* 不透明 */
+
+void      track_default_cfg(track_cfg_t *cfg);
+
+/* mem 块所需字节数；帧尺寸非法（小于 32）返回 0。 */
+size_t    track_ctx_size(uint16_t frame_w, uint16_t frame_h);
+
+/* cfg 传 NULL 用默认配置。mem 不足返回 ESP_ERR_INVALID_SIZE，
+ * 指针或帧尺寸非法返回 ESP_ERR_INVALID_ARG。 */
+esp_err_t track_init(void *mem, size_t mem_size, uint16_t frame_w, uint16_t frame_h, const track_cfg_t *cfg);
+
+/* 越界字段会被夹到安全范围（空值会让搜索无从下手）。 */
+void      track_set_cfg(track_ctx_t *ctx, const track_cfg_t *cfg);
+
+/* 换参考图后回到 SEARCH，滤波与计数全部清零。 */
+esp_err_t track_set_ref(track_ctx_t *ctx, const track_ref_t *ref);
+
+/* 回到 IDLE。 */
+void      track_clear_ref(track_ctx_t *ctx);
+
+/* 处理一帧。帧尺寸与 track_init 不一致、或指针为空返回 ESP_ERR_INVALID_ARG。
+ * 没有参考图时直接回 IDLE 结果、不碰像素。 */
+esp_err_t track_process(track_ctx_t *ctx, const uint8_t *rgb565, uint16_t w, uint16_t h,
+                        uint32_t seq, uint32_t now_ms, track_result_t *out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* TRACK_DETECT_H */

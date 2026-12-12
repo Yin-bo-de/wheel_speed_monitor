@@ -25,9 +25,17 @@ typedef enum {
     CAMERA_DRV_RES_SVGA = 2,
 } camera_drv_res_t;
 
+/* 像素格式档位。JPEG 由传感器硬件编码（现有预览路径）；RGB565 让传感器直出
+ * 原始帧，给需要逐像素访问画面的追踪任务用，JPEG 改由上层软件编码。 */
+typedef enum {
+    CAMERA_DRV_PIXFMT_JPEG = 0,
+    CAMERA_DRV_PIXFMT_RGB565 = 1,
+} camera_drv_pixfmt_t;
+
 typedef struct {
     uint32_t res;     /* camera_drv_res_t */
     uint32_t quality; /* JPEG quality 4..63，值小画质高 */
+    uint32_t pixfmt;  /* camera_drv_pixfmt_t；0 = JPEG（现有行为） */
 } camera_drv_cfg_t;
 
 /* handle 是 esp32-camera 的 camera_fb_t；上层不解释它，只原样传回 release。 */
@@ -60,10 +68,12 @@ esp_err_t camera_drv_set_fps(uint32_t base_fps, uint32_t target_fps);
 esp_err_t camera_drv_reset_fps(void);
 
 /* 运行中调整 JPEG 画质（4..63，值越大压缩越强）。网络自适应在帧率
- * 已经降到下限、发送仍拥堵时用它继续减小帧体积。只有 cam_publish_task 调用。 */
+ * 已经降到下限、发送仍拥堵时用它继续减小帧体积。只有 cam_publish_task 调用。
+ * RGB565 档位下传感器不出 JPEG，这里是返回 ESP_OK 的空操作，不碰寄存器。 */
 esp_err_t camera_drv_set_quality(uint32_t quality);
 
 /* 取一帧，阻塞到驱动自己的取帧超时（esp32-camera 约 4 秒）或拿到帧。
+ * 只接受 init 时选定的像素格式；out->len 是这一帧的真实字节数。
  * 成功返回 ESP_OK，out->handle 必须交给 camera_drv_release。 */
 esp_err_t camera_drv_grab(camera_drv_frame_t *out);
 
@@ -72,6 +82,9 @@ void camera_drv_release(camera_drv_frame_t *frame);
 
 /* 当前分辨率下给 esp32-camera 的 JPEG 缓冲大小，也是发布/发送缓冲的上限。 */
 size_t camera_drv_max_jpeg(uint32_t res);
+
+/* RGB565 一帧字节数 = w*h*2。 */
+size_t camera_drv_max_raw(uint32_t res);
 
 uint16_t camera_drv_width(uint32_t res);
 uint16_t camera_drv_height(uint32_t res);

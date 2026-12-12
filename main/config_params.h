@@ -14,6 +14,7 @@
  * 门桥/齿轮减速比折算到轮侧）；
  * v9（136B）在尾部追加两路自控舵机（J10/J11）的模拟开关、输出反转位图与
  * 中立位脉宽；
+ * v10（168B）在尾部追加物体跟随：云台跟随来源 auto_src 与跟踪/云台控制参数；
  * 解包按首字节版本号分派——旧 blob 仍可解，缺失字段取默认值（v2 还要按旧
  * 语义换算，见 cfg_params_unpack），上层解出后回写最新版，升级不丢用户已设的配置。
  */
@@ -100,6 +101,29 @@ extern "C" {
 #define CFG_CAM_OVERLAY_ALL (CFG_CAM_OVERLAY_WHEELS | CFG_CAM_OVERLAY_SERVO | \
                              CFG_CAM_OVERLAY_RC | CFG_CAM_OVERLAY_SYS)
 
+/* 云台跟随来源：IMU 姿态（默认，升级前行为）/ 物体跟随 / 关闭（回中立位）。 */
+#define CFG_AUTO_SRC_IMU 0
+#define CFG_AUTO_SRC_TRACK 1
+#define CFG_AUTO_SRC_OFF 2
+
+/* 物体跟随各参数取值范围（与前端表单的 min/max 一一对应） */
+#define CFG_TRACK_FOV_MIN 30.0f
+#define CFG_TRACK_FOV_MAX 120.0f
+#define CFG_TRACK_KP_MIN 0.0f
+#define CFG_TRACK_KP_MAX 10.0f
+#define CFG_TRACK_KD_MIN 0.0f
+#define CFG_TRACK_KD_MAX 2.0f
+#define CFG_TRACK_MAX_RATE_MIN 5.0f
+#define CFG_TRACK_MAX_RATE_MAX 180.0f
+#define CFG_TRACK_DEADBAND_MIN 0.0f
+#define CFG_TRACK_DEADBAND_MAX 40.0f
+#define CFG_TRACK_SCORE_THR_MIN 0.1f
+#define CFG_TRACK_SCORE_THR_MAX 0.9f
+#define CFG_TRACK_NCC_THR_MIN 0.1f
+#define CFG_TRACK_NCC_THR_MAX 0.95f
+#define CFG_TRACK_STREAM_DIV_MIN 1
+#define CFG_TRACK_STREAM_DIV_MAX 8
+
 /* blob 定长布局（尾部补零）：
  *   v1 段 0..31：版本(1B) + magnets(1B) + diam(4B) + alpha(4B float)
  *               + wheel_enabled(1B 位图) + sim_on(1B) + sim_rpm[4](16B) + debounce_ms(4B)
@@ -116,10 +140,14 @@ extern "C" {
  *   v8 段 112..127：gear_ratio[4](float×4)
  *   v9 段 128..135：servo_auto_sim(1B) + servo_auto_invert(1B 位图) + 保留(2B)
  *               + servo_auto_neutral_us(u16×2)
+ *   v10 段 136..167：auto_src(1B) + track_stream_div(1B) + 保留(2B)
+ *               + track_fov_deg/kp/kd/max_rate/deadband_px/score_thr/ncc_thr(float×7)
  * v2 段（32..71）与 v3 段是同义不同形：v2 用共享的 min/center/max + invert
  * 位图描述脉宽，v3 换成每通道两档，因此长 4 字节、其余字段偏移整体后移。 */
-#define CFG_PARAMS_BLOB_VERSION 9
-#define CFG_PARAMS_BLOB_SIZE 136
+#define CFG_PARAMS_BLOB_VERSION 10
+#define CFG_PARAMS_BLOB_SIZE 168
+#define CFG_PARAMS_BLOB_VERSION_9 9
+#define CFG_PARAMS_BLOB_SIZE_V9 136
 #define CFG_PARAMS_BLOB_VERSION_8 8
 #define CFG_PARAMS_BLOB_SIZE_V8 128
 #define CFG_PARAMS_BLOB_VERSION_7 7
@@ -198,6 +226,19 @@ typedef struct {
     bool servo_auto_sim; /* true=模拟舵机模型；false=LEDC 驱动真实舵机 */
     bool servo_auto_invert[CFG_SERVO_AUTO_COUNT]; /* 输出脉宽反转（量程镜像） */
     uint32_t servo_auto_neutral_us[CFG_SERVO_AUTO_COUNT]; /* 中立位 1000..2000µs */
+
+    /* ---- v10：物体跟随 ----
+     * auto_src 决定 J10/J11 的目标角从哪来（IMU 姿态 / 跟踪器 / 固定中立位），
+     * 其余字段分别喂 track_detect 的门限与 track_ctl 的控制参数。 */
+    uint8_t auto_src;        /* CFG_AUTO_SRC_* */
+    float track_fov_deg;     /* 相机水平视场角 30..120 */
+    float track_kp;          /* 位置误差增益 0..10 */
+    float track_kd;          /* 误差变化率增益 0..2 */
+    float track_max_rate;    /* 云台目标角最大变化速率 5..180 度/秒 */
+    float track_deadband_px; /* 像素死区 0..40 */
+    float track_score_thr;   /* 搜索态反投影均值门限 0.1..0.9 */
+    float track_ncc_thr;     /* 搜索态模板 ZNCC 门限 0.1..0.95 */
+    uint8_t track_stream_div; /* 每几帧编码发布一次带框预览 1..8 */
 } cfg_params_t;
 
 void cfg_params_default(cfg_params_t *cfg);
@@ -205,7 +246,8 @@ void cfg_params_default(cfg_params_t *cfg);
 /* 校验单字段；字段名与 JSON 命令一致（magnets、diam、alpha、en、sim、
  * sim_rpm、debounce、gear_ratio，以及 v2 的舵机与锁定策略各字段、
  * v6 的 slip_confirm_ms，v7 的 lock_max_speed_rpm / lock_max_delta_rpm /
- * lock_sync_stable_ms，v9 的 servo_auto_neutral_us，见上表）。
+ * lock_sync_stable_ms，v9 的 servo_auto_neutral_us，v10 的 auto_src /
+ * track_* 各字段，见上表）。
  * 未知字段返回 ESP_OK（命令层忽略）。
  * 跨字段约束（min<center<max、hold_max>=hold）随任一相关字段被写时一并检查，
  * 前端整组提交即保持一致。 */

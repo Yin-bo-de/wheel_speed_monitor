@@ -46,6 +46,14 @@ set(CAM_RATE_SRCS
 set(LOG_CORE_SRCS
     ${CMAKE_CURRENT_SOURCE_DIR}/../../components/log_core/log_core.c
 )
+set(TRACKER_SRCS
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../components/tracker/track_ref.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../components/tracker/track_detect.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../components/tracker/track_ctl.c
+)
+# 跟踪组件按帧算像素，宿主机测试也要带优化编译：-O0 下单帧会超出 3ms 预算，
+# 测出来的耗时对固件（IDF 默认 -Og/-O2）也没有参考价值。
+set_source_files_properties(${TRACKER_SRCS} PROPERTIES COMPILE_OPTIONS "-O2")
 set(MAIN_SRCS
     ${CMAKE_CURRENT_SOURCE_DIR}/../../main/config_params.c
 )
@@ -61,6 +69,7 @@ set(COMMON_INC_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/../../components/rc_input/include
     ${CMAKE_CURRENT_SOURCE_DIR}/../../components/cam_rate/include
     ${CMAKE_CURRENT_SOURCE_DIR}/../../components/log_core/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../components/tracker/include
     ${CMAKE_CURRENT_SOURCE_DIR}/../../main
 )
 
@@ -88,3 +97,6 @@ add_native_test(rc_input ${RC_INPUT_SRCS})
 add_native_test(rc_render ${RC_INPUT_SRCS})
 add_native_test(cam_rate ${CAM_RATE_SRCS})
 add_native_test(log_core ${LOG_CORE_SRCS})
+add_native_test(track_ref ${TRACKER_SRCS})
+add_native_test(track_detect ${TRACKER_SRCS})
+add_native_test(track_ctl ${TRACKER_SRCS})

@@ -1,4 +1,5 @@
 /* bench_cam 实现：见头文件与 docs/CAMERA_DESIGN.md 4.5.1。 */
+#include <stdlib.h>
 #include <string.h>
 
 #include "bench_cam.h"
@@ -9,6 +10,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/task.h"
+#include "img_converters.h"
 
 #include "wheel_config.h"
 
@@ -129,6 +131,38 @@ static uint32_t s_base_last_ms;                    /* 上次校准/观测更新�
 static bool s_base_dirty;                          /* base 变了，待重设限速 */
 static uint32_t s_next_grab_ms;
 
+/* ---- 追踪档位（RGB565 原始帧槽） ----
+ * 槽内存的分配/释放只在 cam_publish_task 里做；track 任务只改 held/ready 标志，
+ * 临界区用独立的 s_raw_lock，拷贝本身放在锁外。 */
+#define CAM_RAW_SLOTS 2
+
+/* bench_cam_set_track_mode 只写这个标志（单 bool，任意任务可写），
+ * 真正的档位切换由发布任务在下一轮循环里完成。 */
+static volatile bool s_track_requested;
+static bool s_track_active; /* 发布任务当前生效的档位 */
+static SemaphoreHandle_t s_raw_lock;
+static uint8_t *s_raw_buf[CAM_RAW_SLOTS];
+static size_t s_raw_cap;
+static bool s_raw_held[CAM_RAW_SLOTS];  /* track 任务独占中 */
+static bool s_raw_ready[CAM_RAW_SLOTS]; /* 已填好，等 acquire */
+static uint32_t s_raw_seq[CAM_RAW_SLOTS];
+/* release() 不带参数，靠这个栈记住最近几次 acquire 交出去的槽。 */
+static int8_t s_raw_held_stack[CAM_RAW_SLOTS];
+static uint8_t s_raw_held_cnt;
+static uint16_t s_raw_w, s_raw_h;
+static uint32_t s_raw_next_seq;
+static uint32_t s_raw_drops;
+/* 槽还被 track 任务占着时不能释放内存，推迟到它 release 之后由发布任务回收。 */
+static bool s_raw_free_pending;
+static TaskHandle_t s_raw_wait_task;
+/* 追踪档的快照缓冲：发布任务自己用 fmt2jpg 编码的无框帧。/cam/snapshot 只读它，
+ * 不依赖 track 任务往发布缓冲里塞的画框帧。归 s_lock。 */
+static uint8_t *s_snap_buf;
+static size_t s_snap_cap;
+static size_t s_snap_len;
+static bool s_snapshot_pending;
+static uint32_t s_frame_seq; /* 最近一次 bench_cam_publish_jpeg 带来的原始帧序号 */
+
 static uint32_t now_ms(void)
 {
     return xTaskGetTickCount() * portTICK_PERIOD_MS;
@@ -147,6 +181,190 @@ static void unlock(void)
 static bool deadline_due(uint32_t now, uint32_t deadline)
 {
     return deadline != CAM_DEADLINE_NONE && (int32_t)(now - deadline) >= 0;
+}
+
+static void raw_lock(void)
+{
+    xSemaphoreTake(s_raw_lock, portMAX_DELAY);
+}
+
+static void raw_unlock(void)
+{
+    xSemaphoreGive(s_raw_lock);
+}
+
+/* 等待者沿用流任务的唤醒方式：发布任务填好槽后 xTaskNotifyGive。 */
+static void raw_notify_waiter(void)
+{
+    TaskHandle_t task = s_raw_wait_task;
+    if (task != NULL) {
+        xTaskNotifyGive(task);
+    }
+}
+
+/* 追踪档的采集节奏只跟用户上限和传感器实测基准；网络自适应（cam_rate）继续
+ * 作用于流任务的发送节奏，不该把追踪帧率也一起压低。 */
+static uint32_t capture_fps_locked(void)
+{
+    if (!s_track_active) {
+        return cam_rate_effective(&s_rate);
+    }
+    uint32_t cap = s_user_fps_cap;
+    if (s_base_fps != 0 && s_base_fps < cap) {
+        cap = s_base_fps;
+    }
+    return cap != 0 ? cap : 1;
+}
+
+/* 传感器与驱动给出的是大端 RGB565（高字节在前，见 img_converters 的默认
+ * jpgSetRgb565BE），而槽的契约是小端 uint16（r5g6b5），拷贝时逐像素换字节。 */
+static void copy_rgb565_le(uint8_t *dst, const uint8_t *src, size_t len)
+{
+    size_t i = 0;
+    for (; i + 4 <= len; i += 4) {
+        uint32_t v;
+        memcpy(&v, src + i, sizeof(v));
+        v = ((v & 0x00FF00FFu) << 8) | ((v >> 8) & 0x00FF00FFu);
+        memcpy(dst + i, &v, sizeof(v));
+    }
+    for (; i + 2 <= len; i += 2) {
+        uint8_t hi = src[i];
+        dst[i] = src[i + 1];
+        dst[i + 1] = hi;
+    }
+}
+
+/* 传感器 quality 4..63（值小画质高）→ jpge 1..100（值大画质高）。 */
+static uint8_t soft_jpg_quality(uint32_t user_q)
+{
+    if (user_q < CFG_CAM_QUALITY_MIN) {
+        user_q = CFG_CAM_QUALITY_MIN;
+    }
+    if (user_q > CFG_CAM_QUALITY_MAX) {
+        user_q = CFG_CAM_QUALITY_MAX;
+    }
+    uint32_t q = 100u - ((user_q - CFG_CAM_QUALITY_MIN) * 99u) /
+                          (CFG_CAM_QUALITY_MAX - CFG_CAM_QUALITY_MIN);
+    return (uint8_t)q;
+}
+
+/* 发布任务调用：分配两个原始帧槽和追踪档的快照缓冲。上一批槽还没回收干净时
+ * 返回 false，让 init 等一等，不要叠着分配。 */
+static bool raw_slots_alloc(uint32_t res)
+{
+    if (s_raw_free_pending) {
+        return false;
+    }
+    size_t cap = camera_drv_max_raw(res);
+    size_t snap_cap = camera_drv_max_jpeg(res);
+    uint8_t *b0 = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint8_t *b1 = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint8_t *snap = heap_caps_malloc(snap_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (b0 == NULL || b1 == NULL || snap == NULL) {
+        if (b0 != NULL) {
+            heap_caps_free(b0);
+        }
+        if (b1 != NULL) {
+            heap_caps_free(b1);
+        }
+        if (snap != NULL) {
+            heap_caps_free(snap);
+        }
+        ESP_LOGE(TAG, "PSRAM raw slot alloc failed (%u B x2 + %u B)",
+                 (unsigned)cap, (unsigned)snap_cap);
+        return false;
+    }
+
+    raw_lock();
+    s_raw_buf[0] = b0;
+    s_raw_buf[1] = b1;
+    s_raw_cap = cap;
+    s_raw_held[0] = s_raw_held[1] = false;
+    s_raw_ready[0] = s_raw_ready[1] = false;
+    s_raw_seq[0] = s_raw_seq[1] = 0;
+    s_raw_held_cnt = 0;
+    s_raw_w = camera_drv_width(res);
+    s_raw_h = camera_drv_height(res);
+    raw_unlock();
+
+    lock();
+    s_snap_buf = snap;
+    s_snap_cap = snap_cap;
+    s_snap_len = 0;
+    s_snapshot_pending = false;
+    unlock();
+
+    ESP_LOGI(TAG, "raw slots ready: %ux%u, %u B each", (unsigned)s_raw_w,
+             (unsigned)s_raw_h, (unsigned)cap);
+    return true;
+}
+
+/* 发布任务调用（deinit / 失败 / 模式切回 JPEG）：清掉待取帧并唤醒等待者。
+ * 槽被 track 任务占着时内存不能释放，标记成待回收。 */
+static void raw_slots_free(void)
+{
+    uint8_t *b0 = NULL;
+    uint8_t *b1 = NULL;
+    bool defer = false;
+
+    raw_lock();
+    s_raw_ready[0] = s_raw_ready[1] = false;
+    if (s_raw_held[0] || s_raw_held[1]) {
+        s_raw_free_pending = true;
+        defer = true;
+    } else {
+        b0 = s_raw_buf[0];
+        b1 = s_raw_buf[1];
+        s_raw_buf[0] = s_raw_buf[1] = NULL;
+        s_raw_cap = 0;
+    }
+    raw_unlock();
+
+    lock();
+    if (s_snap_buf != NULL) {
+        heap_caps_free(s_snap_buf);
+        s_snap_buf = NULL;
+    }
+    s_snap_cap = 0;
+    s_snap_len = 0;
+    s_snapshot_pending = false;
+    unlock();
+
+    if (b0 != NULL) {
+        heap_caps_free(b0);
+    }
+    if (b1 != NULL) {
+        heap_caps_free(b1);
+    }
+    if (defer) {
+        ESP_LOGW(TAG, "raw slot still held by track task, free deferred");
+    }
+    raw_notify_waiter();
+}
+
+/* 发布任务每轮调用：track 任务 release 之后把推迟的槽内存收回来。 */
+static void raw_collect_pending(void)
+{
+    if (!s_raw_free_pending) {
+        return;
+    }
+    uint8_t *b0 = NULL;
+    uint8_t *b1 = NULL;
+    raw_lock();
+    if (!s_raw_held[0] && !s_raw_held[1]) {
+        b0 = s_raw_buf[0];
+        b1 = s_raw_buf[1];
+        s_raw_buf[0] = s_raw_buf[1] = NULL;
+        s_raw_cap = 0;
+        s_raw_free_pending = false;
+    }
+    raw_unlock();
+    if (b0 != NULL) {
+        heap_caps_free(b0);
+    }
+    if (b1 != NULL) {
+        heap_caps_free(b1);
+    }
 }
 
 /* 调用时 s_lock 已持有。上限取用户配置和传感器实测基准的较小值：
@@ -290,20 +508,131 @@ static bool alloc_pub_locked(uint32_t res)
     return true;
 }
 
+/* 采集侧统计的日志快照：锁内填好，锁外打印。 */
+typedef struct {
+    bool log_fps;
+    float fps;
+    uint32_t target;
+    uint32_t cap;
+    bool log_base;
+    uint32_t base_old;
+    uint32_t base_new;
+    bool log_quality;
+    uint32_t q_old;
+    uint32_t q_new;
+    uint32_t avg_send;
+} cam_capture_log_t;
+
+/* 调用时 s_lock 已持有。1 秒帧率窗口、5 秒日志窗口、基准帧率滚动观测和
+ * 自适应画质评估都在这里。JPEG 档与追踪档共用；追踪档不做画质自适应——
+ * 传感器不出 JPEG，画质由 track 侧的软件编码决定。 */
+static void capture_stats_locked(uint32_t now, cam_capture_log_t *log)
+{
+    if (s_fps_window_ms == 0) {
+        s_fps_window_ms = now;
+        s_fps_frames = 0;
+    }
+    s_fps_frames++;
+    if (s_fps_log_start_ms == 0) {
+        s_fps_log_start_ms = now;
+        s_fps_log_frames = 0;
+    }
+    s_fps_log_frames++;
+
+    uint32_t elapsed = now - s_fps_window_ms;
+    if (elapsed < 1000) {
+        return;
+    }
+    s_fps = (float)s_fps_frames * 1000.0f / (float)elapsed;
+    s_fps_window_ms = now;
+    s_fps_frames = 0;
+
+    /* 采集侧实测。和 camstream 的 stream 日志对齐看：grab 低是采集，
+     * grab 正常而 send 低是网络。 */
+    uint32_t log_elapsed = now - s_fps_log_start_ms;
+    if (log_elapsed < CAM_BASE_OBSERVE_MS) {
+        return;
+    }
+    log->log_fps = true;
+    log->fps = (float)s_fps_log_frames * 1000.0f / (float)log_elapsed;
+    s_fps_log_start_ms = now;
+    s_fps_log_frames = 0;
+    uint32_t target_snapshot = capture_fps_locked();
+    uint32_t cap_snapshot = cam_rate_cap(&s_rate);
+
+    /* 未限速时 grab 就是当前基准帧率，滚动更新以跟光照变化。
+     * 限速时 grab 等于目标，不能拿来更新，否则会把 base 越拉越低。 */
+    if (s_fps_calibrated && s_sensor_fps_ok && !s_calib_active &&
+        target_snapshot >= s_base_fps) {
+        uint32_t observed = (uint32_t)(log->fps + 0.5f);
+        /* 1fps 的统计抖动不算能力变化，否则 base/cap/target
+         * 会在 11/12 之间来回刷，日志和 VTS 都跟着抖。 */
+        uint32_t diff = observed > s_base_fps ? observed - s_base_fps
+                                              : s_base_fps - observed;
+        if (observed >= 1 && diff >= 2) {
+            if (observed < s_base_fps && s_base_low_streak < CAM_BASE_LOW_CONFIRM) {
+                s_base_low_streak++;
+            } else {
+                log->base_old = s_base_fps;
+                log->base_new = observed;
+                s_base_fps = observed;
+                s_base_last_ms = now;
+                s_base_dirty = true;
+                s_base_low_streak = 0;
+                apply_rate_cap_locked();
+                /* 上限可能刚被压低，日志按夹后的值打印 */
+                target_snapshot = capture_fps_locked();
+                cap_snapshot = cam_rate_cap(&s_rate);
+                log->log_base = true;
+            }
+        } else {
+            s_base_low_streak = 0;
+        }
+    }
+
+    if (s_quality_auto_ok && !s_track_active) {
+        uint32_t q_before = s_quality.effective;
+        if (adapt_quality_locked()) {
+            log->log_quality = true;
+            log->q_old = q_before;
+            log->q_new = s_quality.effective;
+            log->avg_send = s_rate.last_avg_ms;
+        }
+        /* 目标值和传感器实际值不一致：上次写失败，等下一个
+         * 5 秒窗口再试，不要在循环里反复打扰 SCCB。 */
+        if (s_quality.effective != s_quality.applied) {
+            s_quality_pending = true;
+        }
+    }
+
+    log->target = target_snapshot;
+    log->cap = cap_snapshot;
+}
+
+static void log_capture(const cam_capture_log_t *log)
+{
+    if (log->log_fps) {
+        ESP_LOGI(TAG, "grab fps=%.1f target=%lu cap=%lu pacing=%s", log->fps,
+                 (unsigned long)log->target, (unsigned long)log->cap,
+                 s_sensor_fps_ok ? "sensor" : "grab");
+    }
+    if (log->log_base) {
+        ESP_LOGI(TAG, "base observed: %lu -> %lu fps", (unsigned long)log->base_old,
+                 (unsigned long)log->base_new);
+    }
+    if (log->log_quality) {
+        ESP_LOGI(TAG, "auto quality: %lu -> %lu (user %lu, avg_send %lu ms)",
+                 (unsigned long)log->q_old, (unsigned long)log->q_new,
+                 (unsigned long)s_applied_quality, (unsigned long)log->avg_send);
+    }
+}
+
 static void publish_frame(const camera_drv_frame_t *frame, uint32_t now)
 {
     bool published = false;
-    bool log_fps = false;
-    bool log_base = false;
-    float fps_snapshot = 0.0f;
-    uint32_t target_snapshot = 0;
-    uint32_t cap_snapshot = 0;
-    uint32_t base_log_old = 0;
-    uint32_t base_log_new = 0;
-    bool log_quality = false;
-    uint32_t quality_log_old = 0;
-    uint32_t quality_log_new = 0;
-    uint32_t avg_send_snapshot = 0;
+    cam_capture_log_t log;
+    memset(&log, 0, sizeof(log));
+
     lock();
     /* 能拿到帧就说明传感器还在出数据，失败计数清零；帧太大只是发布缓冲
      * 不够，不该和"取帧超时"混成同一个故障。 */
@@ -314,82 +643,7 @@ static void publish_frame(const camera_drv_frame_t *frame, uint32_t now)
         s_frame_gen++;
         s_last_frame_ms = now;
         published = true;
-
-        if (s_fps_window_ms == 0) {
-            s_fps_window_ms = now;
-            s_fps_frames = 0;
-        }
-        s_fps_frames++;
-        if (s_fps_log_start_ms == 0) {
-            s_fps_log_start_ms = now;
-            s_fps_log_frames = 0;
-        }
-        s_fps_log_frames++;
-
-        uint32_t elapsed = now - s_fps_window_ms;
-        if (elapsed >= 1000) {
-            s_fps = (float)s_fps_frames * 1000.0f / (float)elapsed;
-            s_fps_window_ms = now;
-            s_fps_frames = 0;
-            /* 采集侧实测。和 camstream 的 stream 日志对齐看：grab 低是采集，
-             * grab 正常而 send 低是网络。 */
-            uint32_t log_elapsed = now - s_fps_log_start_ms;
-            if (log_elapsed >= CAM_BASE_OBSERVE_MS) {
-                log_fps = true;
-                fps_snapshot = (float)s_fps_log_frames * 1000.0f / (float)log_elapsed;
-                s_fps_log_start_ms = now;
-                s_fps_log_frames = 0;
-                target_snapshot = cam_rate_effective(&s_rate);
-                cap_snapshot = cam_rate_cap(&s_rate);
-
-                /* 未限速时 grab 就是当前基准帧率，滚动更新以跟光照变化。
-                 * 限速时 grab 等于目标，不能拿来更新，否则会把 base 越拉越低。 */
-                if (s_fps_calibrated && s_sensor_fps_ok && !s_calib_active &&
-                    target_snapshot >= s_base_fps) {
-                    uint32_t observed = (uint32_t)(fps_snapshot + 0.5f);
-                    /* 1fps 的统计抖动不算能力变化，否则 base/cap/target
-                     * 会在 11/12 之间来回刷，日志和 VTS 都跟着抖。 */
-                    uint32_t diff = observed > s_base_fps
-                                        ? observed - s_base_fps
-                                        : s_base_fps - observed;
-                    if (observed >= 1 && diff >= 2) {
-                        if (observed < s_base_fps &&
-                            s_base_low_streak < CAM_BASE_LOW_CONFIRM) {
-                            s_base_low_streak++;
-                        } else {
-                            base_log_old = s_base_fps;
-                            base_log_new = observed;
-                            s_base_fps = observed;
-                            s_base_last_ms = now;
-                            s_base_dirty = true;
-                            s_base_low_streak = 0;
-                            apply_rate_cap_locked();
-                            /* 上限可能刚被压低，日志按夹后的值打印 */
-                            target_snapshot = cam_rate_effective(&s_rate);
-                            cap_snapshot = cam_rate_cap(&s_rate);
-                            log_base = true;
-                        }
-                    } else {
-                        s_base_low_streak = 0;
-                    }
-                }
-
-                if (s_quality_auto_ok) {
-                    uint32_t q_before = s_quality.effective;
-                    if (adapt_quality_locked()) {
-                        log_quality = true;
-                        quality_log_old = q_before;
-                        quality_log_new = s_quality.effective;
-                        avg_send_snapshot = s_rate.last_avg_ms;
-                    }
-                    /* 目标值和传感器实际值不一致：上次写失败，等下一个
-                     * 5 秒窗口再试，不要在循环里反复打扰 SCCB。 */
-                    if (s_quality.effective != s_quality.applied) {
-                        s_quality_pending = true;
-                    }
-                }
-            }
-        }
+        capture_stats_locked(now, &log);
     } else if (s_pub != NULL && frame->len > s_pub_cap) {
         if ((s_big_frame_drops++ % 60u) == 0) {
             ESP_LOGW(TAG, "frame %u B exceeds publish buffer %u B, dropped",
@@ -398,26 +652,107 @@ static void publish_frame(const camera_drv_frame_t *frame, uint32_t now)
     }
     unlock();
 
-    if (log_fps) {
-        ESP_LOGI(TAG, "grab fps=%.1f target=%lu cap=%lu pacing=%s",
-                 fps_snapshot, (unsigned long)target_snapshot,
-                 (unsigned long)cap_snapshot, s_sensor_fps_ok ? "sensor" : "grab");
-    }
-    if (log_base) {
-        ESP_LOGI(TAG, "base observed: %lu -> %lu fps",
-                 (unsigned long)base_log_old, (unsigned long)base_log_new);
-    }
-    if (log_quality) {
-        ESP_LOGI(TAG, "auto quality: %lu -> %lu (user %lu, avg_send %lu ms)",
-                 (unsigned long)quality_log_old, (unsigned long)quality_log_new,
-                 (unsigned long)s_applied_quality, (unsigned long)avg_send_snapshot);
-    }
+    log_capture(&log);
 
     /* 通知放在锁外：发送侧不在锁内做任何事，这里也不持锁做调度操作。
      * 没有流时通知会累积计数，流任务开始发送前会清一次。 */
     if (published && s_frame_wait_task != NULL) {
         xTaskNotifyGive(s_frame_wait_task);
     }
+}
+
+/* 追踪档的一帧：原始帧拷进没被 track 任务占用的槽（换字节序）、seq++、唤醒
+ * 等待者；两个槽都忙就丢帧并计数。发布任务自己不发布 JPEG——只有快照请求
+ * 在等时，才用 fmt2jpg 编码这一帧（不画框），不依赖 track 任务。 */
+static void track_frame(const camera_drv_frame_t *frame, uint32_t now)
+{
+    cam_capture_log_t log;
+    memset(&log, 0, sizeof(log));
+
+    bool snap_pending;
+    uint32_t user_q;
+    lock();
+    s_fail_count = 0;
+    capture_stats_locked(now, &log);
+    snap_pending = s_snapshot_pending;
+    user_q = s_applied_quality;
+    unlock();
+
+    int idx = -1;
+    uint32_t drops = 0;
+    raw_lock();
+    /* 优先空槽，其次覆盖最旧的一帧（track 任务要的是最新画面）。 */
+    for (int i = 0; i < CAM_RAW_SLOTS; i++) {
+        if (s_raw_buf[i] == NULL || s_raw_held[i]) {
+            continue;
+        }
+        if (idx < 0 || (!s_raw_ready[i] && s_raw_ready[idx]) ||
+            (s_raw_ready[i] == s_raw_ready[idx] && s_raw_seq[i] < s_raw_seq[idx])) {
+            idx = i;
+        }
+    }
+    if (idx < 0) {
+        drops = ++s_raw_drops;
+    } else {
+        /* 拷贝放在锁外，期间不能被 acquire 取走。 */
+        s_raw_ready[idx] = false;
+        s_raw_w = frame->width;
+        s_raw_h = frame->height;
+    }
+    raw_unlock();
+
+    log_capture(&log);
+
+    if (idx < 0) {
+        if ((drops % 60u) == 1u) {
+            ESP_LOGW(TAG, "raw slots busy, frame dropped (%lu)", (unsigned long)drops);
+        }
+        return;
+    }
+
+    size_t len = frame->len;
+    if (len > s_raw_cap) {
+        len = s_raw_cap;
+    }
+    copy_rgb565_le(s_raw_buf[idx], frame->data, len);
+
+    if (snap_pending) {
+        uint8_t *jpg = NULL;
+        size_t jpg_len = 0;
+        if (fmt2jpg(s_raw_buf[idx], len, frame->width, frame->height, PIXFORMAT_RGB565,
+                    soft_jpg_quality(user_q), &jpg, &jpg_len)) {
+            bool published = false;
+            lock();
+            s_snapshot_pending = false;
+            if (s_pub != NULL && jpg_len <= s_pub_cap) {
+                memcpy(s_pub, jpg, jpg_len);
+                s_frame_len = jpg_len;
+                s_frame_gen++;
+                s_last_frame_ms = now;
+                published = true;
+            }
+            if (s_snap_buf != NULL && jpg_len <= s_snap_cap) {
+                memcpy(s_snap_buf, jpg, jpg_len);
+                s_snap_len = jpg_len;
+            }
+            unlock();
+            free(jpg);
+            if (published && s_frame_wait_task != NULL) {
+                xTaskNotifyGive(s_frame_wait_task);
+            }
+        } else {
+            lock();
+            s_snapshot_pending = false; /* 编码失败不等下一帧重试，页面会再请求 */
+            unlock();
+            ESP_LOGW(TAG, "snapshot fmt2jpg failed");
+        }
+    }
+
+    raw_lock();
+    s_raw_seq[idx] = ++s_raw_next_seq;
+    s_raw_ready[idx] = true;
+    raw_unlock();
+    raw_notify_waiter();
 }
 
 /* 相机每次 init/deinit/失败都从头校准；这些状态只归 cam_task 使用。 */
@@ -484,7 +819,7 @@ static void finish_calib(uint32_t grab_ms, bool was_recal)
     uint32_t target;
     lock();
     apply_rate_cap_locked();
-    target = cam_rate_effective(&s_rate);
+    target = capture_fps_locked();
     unlock();
 
     esp_err_t e = camera_drv_set_fps(s_base_fps, target);
@@ -514,7 +849,7 @@ static void calibrate_sensor_fps(uint32_t grab_ms)
 
     uint32_t eff;
     lock();
-    eff = cam_rate_effective(&s_rate);
+    eff = capture_fps_locked();
     unlock();
 
     if (!s_calib_active && s_fps_calibrated && eff < s_base_fps &&
@@ -575,7 +910,7 @@ static void pace_next_grab(void)
     }
     uint32_t eff;
     lock();
-    eff = cam_rate_effective(&s_rate);
+    eff = capture_fps_locked();
     unlock();
     if (eff == 0) {
         eff = 1;
@@ -597,6 +932,9 @@ static void cam_task(void *arg)
         uint32_t cfg_policy, cfg_res, cfg_quality, cfg_fps_cap, cfg_overlay;
         bool have_cfg = read_cam_cfg(&cfg_policy, &cfg_res, &cfg_quality,
                                      &cfg_fps_cap, &cfg_overlay);
+
+        /* track 任务 release 之后把推迟释放的原始帧槽收回来（不嵌套 s_lock）。 */
+        raw_collect_pending();
 
         cam_action_t action = ACT_NONE;
         bool idle_to_off = false;
@@ -673,6 +1011,22 @@ static void cam_task(void *arg)
             }
         }
 
+        /* 追踪模式切换：只置标志的 set_track_mode 在这里落地。相机在采集中就
+         * 走重 init（deinit + 按另一档位 init），空闲时只记档位，下一次 init
+         * 自然按新档位来。槽随相机会话分配/释放，deinit 里统一回收。 */
+        if (s_track_requested != s_track_active) {
+            bool want = s_track_requested;
+            ESP_LOGI(TAG, "track mode %s -> %s", s_track_active ? "on" : "off",
+                     want ? "on" : "off");
+            s_track_active = want;
+            /* 槽内是小端 RGB565，软件编码器默认按大端解释，必须跟着切。 */
+            jpgSetRgb565BE(!want);
+            if (s_state == CAM_ON || s_state == CAM_INIT) {
+                s_reinit_requested = true;
+                s_stop_stream = true;
+            }
+        }
+
         /* OTA 期间压住一切相机启动。升级在上传 handler 里同步跑，
          * flash 写会停 cache，相机 DMA 和 MJPEG 发送都会跟着卡。 */
         if (s_ota_suspend) {
@@ -706,7 +1060,7 @@ static void cam_task(void *arg)
         }
 
         if (action == ACT_NONE && s_init_requested &&
-            s_applied_policy != CFG_CAM_POLICY_OFF &&
+            s_applied_policy != CFG_CAM_POLICY_OFF && !s_raw_free_pending &&
             (s_state == CAM_IDLE || s_state == CAM_FAIL || s_state == CAM_OFF)) {
             s_init_requested = false;
             s_state = CAM_INIT;
@@ -734,7 +1088,7 @@ static void cam_task(void *arg)
 
         if (action == ACT_NONE && !s_calib_active && s_state == CAM_ON &&
             s_fps_calibrated && s_sensor_fps_ok) {
-            uint32_t eff = cam_rate_effective(&s_rate);
+            uint32_t eff = capture_fps_locked();
             /* base 观测更新后，即使目标没变也要重算分频/VTS。 */
             if (eff != s_sensor_fps_applied || s_base_dirty) {
                 fps_to_apply = eff;
@@ -790,6 +1144,8 @@ static void cam_task(void *arg)
         case ACT_DEINIT:
             (void)camera_drv_deinit();
             reset_calib_state();
+            /* 相机停了：清掉待取的原始帧、唤醒等待者，槽被占用时推迟释放。 */
+            raw_slots_free();
             lock();
             set_idle_locked(idle_to_off ? CAM_OFF : CAM_IDLE);
             cam_rate_stream_stop(&s_rate, now_ms());
@@ -826,11 +1182,18 @@ static void cam_task(void *arg)
             camera_drv_cfg_t dcfg = {
                 .res = init_res,
                 .quality = init_quality,
+                .pixfmt = s_track_active ? CAMERA_DRV_PIXFMT_RGB565 : CAMERA_DRV_PIXFMT_JPEG,
             };
 
             lock();
             bool alloc_ok = alloc_pub_locked(init_res);
             unlock();
+
+            /* 追踪档的原始帧槽随相机会话一起分配；发布缓冲两种档位都要
+             * （JPEG 档由发布任务写，追踪档由 track 任务和快照编码写）。 */
+            if (alloc_ok && s_track_active) {
+                alloc_ok = raw_slots_alloc(init_res);
+            }
 
             if (alloc_ok) {
                 esp_err_t e = camera_drv_init(&dcfg);
@@ -839,6 +1202,10 @@ static void cam_task(void *arg)
                 } else {
                     ESP_LOGE(TAG, "camera init failed: %d", e);
                 }
+            }
+
+            if (!ok) {
+                raw_slots_free();
             }
 
             lock();
@@ -868,9 +1235,10 @@ static void cam_task(void *arg)
                     s_preview_deadline = CAM_DEADLINE_NONE;
                     s_grace_deadline = CAM_DEADLINE_NONE;
                 }
-                ESP_LOGI(TAG, "camera on: %s, q=%lu, target=%lufps",
-                         res_str(init_res), (unsigned long)init_quality,
-                         (unsigned long)cam_rate_effective(&s_rate));
+                ESP_LOGI(TAG, "camera on: %s, %s, q=%lu, target=%lufps",
+                         res_str(init_res), s_track_active ? "RGB565 track" : "JPEG",
+                         (unsigned long)init_quality,
+                         (unsigned long)capture_fps_locked());
             } else {
                 free_pub_locked();
                 s_state = CAM_FAIL;
@@ -891,7 +1259,11 @@ static void cam_task(void *arg)
             if (e == ESP_OK) {
                 /* 取帧会阻塞，时间戳按拿到帧的时刻算，不能用循环开头的 now。 */
                 uint32_t grab_ms = now_ms();
-                publish_frame(&frame, grab_ms);
+                if (s_track_active) {
+                    track_frame(&frame, grab_ms);
+                } else {
+                    publish_frame(&frame, grab_ms);
+                }
                 camera_drv_release(&frame);
                 calibrate_sensor_fps(grab_ms);
                 pace_next_grab();
@@ -907,6 +1279,7 @@ static void cam_task(void *arg)
                     ESP_LOGE(TAG, "frame grab failed %lu times, camera state=fail",
                              (unsigned long)CAM_FAIL_LIMIT);
                     (void)camera_drv_deinit();
+                    raw_slots_free();
                     lock();
                     s_state = CAM_FAIL;
                     s_stop_stream = true;
@@ -941,6 +1314,12 @@ esp_err_t bench_cam_start(cfg_params_t *cfg, SemaphoreHandle_t cfg_mutex)
     if (s_lock == NULL) {
         return ESP_ERR_NO_MEM;
     }
+    s_raw_lock = xSemaphoreCreateMutex();
+    if (s_raw_lock == NULL) {
+        vSemaphoreDelete(s_lock);
+        s_lock = NULL;
+        return ESP_ERR_NO_MEM;
+    }
 
     s_applied_policy = cfg->cam_policy;
     s_applied_res = cfg->cam_res;
@@ -956,6 +1335,8 @@ esp_err_t bench_cam_start(cfg_params_t *cfg, SemaphoreHandle_t cfg_mutex)
                                             NULL, WHEEL_CAM_PUB_PRIO, NULL,
                                             WHEEL_CAM_PUB_CORE);
     if (ok != pdPASS) {
+        vSemaphoreDelete(s_raw_lock);
+        s_raw_lock = NULL;
         vSemaphoreDelete(s_lock);
         s_lock = NULL;
         return ESP_ERR_NO_MEM;
@@ -1134,6 +1515,35 @@ bench_cam_snap_result_t bench_cam_snapshot(uint8_t **out, size_t *len)
         s_init_requested = true;
         xSemaphoreGive(s_lock);
         return r;
+    }
+
+    if (s_track_active) {
+        /* 追踪档：快照只取发布任务自己编码的无框帧，不看 track 任务往发布
+         * 缓冲里塞的画框帧。还没有就排一次编码，页面按 Retry-After 重试。 */
+        size_t snap_len = s_snap_len;
+        if (s_snap_buf == NULL || snap_len == 0) {
+            s_snapshot_pending = true;
+            if (s_applied_policy == CFG_CAM_POLICY_ON_DEMAND && !s_stream_active) {
+                s_grace_deadline = now_ms() + CAM_STREAM_GRACE_MS;
+            }
+            xSemaphoreGive(s_lock);
+            return BENCH_CAM_SNAP_WARMING;
+        }
+        uint8_t *sp = heap_caps_malloc(snap_len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (sp == NULL) {
+            xSemaphoreGive(s_lock);
+            return BENCH_CAM_SNAP_NO_MEM;
+        }
+        memcpy(sp, s_snap_buf, snap_len);
+        /* 顺手排下一帧编码，页面连续轮询时拿到的都是新鲜画面。 */
+        s_snapshot_pending = true;
+        if (s_applied_policy == CFG_CAM_POLICY_ON_DEMAND && !s_stream_active) {
+            s_grace_deadline = now_ms() + CAM_STREAM_GRACE_MS;
+        }
+        xSemaphoreGive(s_lock);
+        *out = sp;
+        *len = snap_len;
+        return BENCH_CAM_SNAP_OK;
     }
 
     if (s_frame_len == 0 || s_pub == NULL) {
@@ -1316,4 +1726,160 @@ bench_cam_state_t bench_cam_state(void)
     default:
         return BENCH_CAM_STATE_INIT;
     }
+}
+
+void bench_cam_set_track_mode(bool enable)
+{
+    /* 只置标志：发布任务下一轮循环读它做 deinit + 按另一档位 init。 */
+    s_track_requested = enable;
+}
+
+bool bench_cam_track_mode(void)
+{
+    return s_track_requested;
+}
+
+esp_err_t bench_cam_raw_acquire(bench_cam_raw_t *out, uint32_t wait_ms)
+{
+    if (out == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    memset(out, 0, sizeof(*out));
+    if (s_raw_lock == NULL || !s_track_requested) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    TaskHandle_t self = xTaskGetCurrentTaskHandle();
+    raw_lock();
+    s_raw_wait_task = self;
+    raw_unlock();
+
+    /* 相机按需待机时像快照一样触发启动；策略关闭或 OTA 期间不启动。 */
+    lock();
+    if (!s_ota_suspend && s_applied_policy != CFG_CAM_POLICY_OFF &&
+        (s_state == CAM_IDLE || s_state == CAM_FAIL)) {
+        s_init_requested = true;
+    }
+    unlock();
+
+    uint32_t start = now_ms();
+    for (;;) {
+        int idx = -1;
+        raw_lock();
+        /* 取最新的一帧；旧的那帧直接被下一轮覆盖，不积压。 */
+        for (int i = 0; i < CAM_RAW_SLOTS; i++) {
+            if (s_raw_ready[i] && !s_raw_held[i] &&
+                (idx < 0 || s_raw_seq[i] > s_raw_seq[idx])) {
+                idx = i;
+            }
+        }
+        if (idx >= 0 && s_raw_held_cnt < CAM_RAW_SLOTS) {
+            s_raw_ready[idx] = false;
+            s_raw_held[idx] = true;
+            s_raw_held_stack[s_raw_held_cnt++] = (int8_t)idx;
+            out->data = s_raw_buf[idx];
+            out->w = s_raw_w;
+            out->h = s_raw_h;
+            out->seq = s_raw_seq[idx];
+        }
+        raw_unlock();
+
+        if (idx >= 0) {
+            /* 追踪消费者在场：on_demand 下顺延保持/宽限计时，别让相机在追踪
+             * 途中被 30 秒计时停掉；track 任务不再取帧时照常超时停采。 */
+            lock();
+            if (s_applied_policy == CFG_CAM_POLICY_ON_DEMAND) {
+                uint32_t now = now_ms();
+                if (s_preview_deadline != CAM_DEADLINE_NONE) {
+                    s_preview_deadline = now + CAM_PREVIEW_HOLD_MS;
+                }
+                if (!s_stream_active) {
+                    s_grace_deadline = now + CAM_STREAM_GRACE_MS;
+                }
+            }
+            unlock();
+            return ESP_OK;
+        }
+
+        uint32_t elapsed = now_ms() - start;
+        if (elapsed >= wait_ms) {
+            return ESP_ERR_TIMEOUT;
+        }
+        /* 沿用流任务的唤醒方式：发布任务填好槽后 xTaskNotifyGive。 */
+        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait_ms - elapsed));
+    }
+}
+
+void bench_cam_raw_release(void)
+{
+    if (s_raw_lock == NULL) {
+        return;
+    }
+    raw_lock();
+    if (s_raw_held_cnt > 0) {
+        int8_t idx = s_raw_held_stack[--s_raw_held_cnt];
+        if (idx >= 0 && idx < CAM_RAW_SLOTS) {
+            s_raw_held[idx] = false;
+        }
+    }
+    raw_unlock();
+    /* 槽内存若被推迟释放，由发布任务在下一轮循环里回收。 */
+}
+
+uint32_t bench_cam_raw_drops(void)
+{
+    if (s_raw_lock == NULL) {
+        return 0;
+    }
+    raw_lock();
+    uint32_t drops = s_raw_drops;
+    raw_unlock();
+    return drops;
+}
+
+esp_err_t bench_cam_publish_jpeg(const uint8_t *jpg, size_t len, uint16_t w, uint16_t h,
+                                 uint32_t seq)
+{
+    if (jpg == NULL || len == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (s_lock == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(200)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+
+    esp_err_t e = ESP_OK;
+    bool published = false;
+    if (s_state != CAM_ON || s_pub == NULL) {
+        e = ESP_ERR_INVALID_STATE;
+    } else if (len > s_pub_cap) {
+        e = ESP_ERR_INVALID_SIZE;
+        if ((s_big_frame_drops++ % 60u) == 0) {
+            ESP_LOGW(TAG, "track frame %u B exceeds publish buffer %u B, dropped",
+                     (unsigned)len, (unsigned)s_pub_cap);
+        }
+    } else {
+        memcpy(s_pub, jpg, len);
+        s_frame_len = len;
+        s_frame_gen++;
+        s_last_frame_ms = now_ms();
+        s_frame_seq = seq;
+        published = true;
+        if (w != camera_drv_width(s_applied_res) || h != camera_drv_height(s_applied_res)) {
+            if ((s_big_frame_drops++ % 60u) == 0) {
+                ESP_LOGW(TAG, "track frame %ux%u != camera %ux%u",
+                         (unsigned)w, (unsigned)h,
+                         (unsigned)camera_drv_width(s_applied_res),
+                         (unsigned)camera_drv_height(s_applied_res));
+            }
+        }
+    }
+    xSemaphoreGive(s_lock);
+
+    if (published && s_frame_wait_task != NULL) {
+        xTaskNotifyGive(s_frame_wait_task);
+    }
+    return e;
 }

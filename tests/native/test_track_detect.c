@@ -1,0 +1,520 @@
+/* track_detect 行为测试：状态机、定位精度、尺度、干扰物、丢失、参数校验、单帧耗时。 */
+#define _POSIX_C_SOURCE 200809L
+
+#include "unity.h"
+#include "unity_runner.h"
+#include "track_detect.h"
+#include "track_ref.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#define FW 320
+#define FH 240
+#define FRAME_BYTES (FW * FH * 2)
+#define REF_W 48
+#define REF_H 48
+#define REF_BYTES (REF_W * REF_H * 2)
+
+void setUp(void) {}
+void tearDown(void) {}
+
+typedef struct {
+    void        *mem;
+    track_ctx_t *ctx;
+    track_ref_t  ref;
+} fixture_t;
+
+static uint8_t s_frame[FRAME_BYTES];
+static uint8_t s_ref_img[REF_BYTES];
+
+static uint16_t pack565(uint8_t r, uint8_t g, uint8_t b)
+{
+    return (uint16_t)((uint16_t)((r >> 3) << 11) | (uint16_t)((g >> 2) << 5) | (uint16_t)(b >> 3));
+}
+
+static void put_px(uint8_t *img, int w, int x, int y, uint16_t px)
+{
+    uint8_t *p = img + ((size_t)y * (size_t)w + (size_t)x) * 2u;
+    p[0] = (uint8_t)(px & 0xFFu);
+    p[1] = (uint8_t)(px >> 8);
+}
+
+static uint16_t get_px(const uint8_t *img, int w, int x, int y)
+{
+    const uint8_t *p = img + ((size_t)y * (size_t)w + (size_t)x) * 2u;
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+/* 灰色背景上的红色带白条小球。 */
+static void make_ball(uint8_t *img)
+{
+    for (int y = 0; y < REF_H; y++) {
+        for (int x = 0; x < REF_W; x++) {
+            int dx = x - 23;
+            int dy = y - 23;
+            uint16_t px = pack565(118, 118, 118);
+            if (dx * dx + dy * dy <= 18 * 18) {
+                bool stripe = (y >= 16 && y < 20) || (y >= 27 && y < 31);
+                px = stripe ? pack565(245, 245, 245) : pack565(215, 30, 30);
+            }
+            put_px(img, REF_W, x, y, px);
+        }
+    }
+}
+
+/* 中等灰带轻微纹理。 */
+static void fill_bg(void)
+{
+    for (int y = 0; y < FH; y++) {
+        for (int x = 0; x < FW; x++) {
+            int v = 112 + ((x * 7 + y * 13) % 9) - 4;
+            put_px(s_frame, FW, x, y, pack565((uint8_t)v, (uint8_t)v, (uint8_t)v));
+        }
+    }
+}
+
+/* 把参考图最近邻缩放后画在 (x,y,w,h)。 */
+static void draw_target(int x, int y, int w, int h)
+{
+    for (int j = 0; j < h; j++) {
+        for (int i = 0; i < w; i++) {
+            int sx = i * REF_W / w;
+            int sy = j * REF_H / h;
+            put_px(s_frame, FW, x + i, y + j, get_px(s_ref_img, REF_W, sx, sy));
+        }
+    }
+}
+
+/* 同色（同样的红）但纹理不同的干扰物：竖黑条。 */
+static void draw_distractor(int x, int y, int w, int h)
+{
+    for (int j = 0; j < h; j++) {
+        for (int i = 0; i < w; i++) {
+            uint16_t px = ((i / 3) & 1) ? pack565(25, 25, 25) : pack565(215, 30, 30);
+            put_px(s_frame, FW, x + i, y + j, px);
+        }
+    }
+}
+
+static void fixture_init(fixture_t *f)
+{
+    size_t sz = track_ctx_size(FW, FH);
+    f->mem = malloc(sz);
+    TEST_ASSERT_NOT_NULL(f->mem);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_init(f->mem, sz, FW, FH, NULL));
+    f->ctx = (track_ctx_t *)f->mem;
+    make_ball(s_ref_img);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_ref_build(s_ref_img, REF_W, REF_H, &f->ref));
+}
+
+static void fixture_free(fixture_t *f)
+{
+    free(f->mem);
+    f->mem = NULL;
+    f->ctx = NULL;
+}
+
+static void process(fixture_t *f, uint32_t seq, uint32_t now_ms, track_result_t *res)
+{
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_process(f->ctx, s_frame, FW, FH, seq, now_ms, res));
+}
+
+static double now_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec / 1e3;
+}
+
+/* 1. 没有参考图：IDLE，不碰像素，序号原样回填、proc_us 不动 */
+static void test_idle_without_ref(void)
+{
+    fixture_t f;
+    fixture_init(&f);
+    fill_bg();
+
+    track_result_t res;
+    memset(&res, 0, sizeof(res));
+    res.proc_us = 12345;
+    process(&f, 0xDEADBEEFu, 1000, &res);
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_IDLE, res.state);
+    TEST_ASSERT_FALSE(res.valid);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, res.cx);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, res.cy);
+    TEST_ASSERT_EQUAL_UINT32(0xDEADBEEFu, res.seq);
+    TEST_ASSERT_EQUAL_UINT32(12345, res.proc_us);
+    fixture_free(&f);
+}
+
+/* 2. SEARCH 找到目标，连续 lock_frames 帧命中后进入 TRACK */
+static void test_search_then_lock(void)
+{
+    fixture_t f;
+    fixture_init(&f);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_set_ref(f.ctx, &f.ref));
+
+    fill_bg();
+    draw_target(120, 70, 48, 48);
+    const float exp_cx = 144.0f;
+    const float exp_cy = 94.0f;
+
+    track_result_t res;
+    process(&f, 1, 1000, &res);
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_SEARCH, res.state);
+    TEST_ASSERT_FALSE(res.valid);
+    TEST_ASSERT_EQUAL_UINT32(1, res.seq);
+    TEST_ASSERT_TRUE(fabsf(res.cx - exp_cx) <= 8.0f);
+    TEST_ASSERT_TRUE(fabsf(res.cy - exp_cy) <= 8.0f);
+    TEST_ASSERT_TRUE(res.score > 0.3f);
+    TEST_ASSERT_TRUE(res.ncc > 0.55f);
+    TEST_ASSERT_TRUE(res.hist > 0.6f);
+
+    process(&f, 2, 1033, &res);
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_SEARCH, res.state);
+    TEST_ASSERT_FALSE(res.valid);
+
+    process(&f, 3, 1066, &res);
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_TRACK, res.state);
+    TEST_ASSERT_TRUE(res.valid);
+    TEST_ASSERT_EQUAL_UINT32(0, res.lost_frames);
+    TEST_ASSERT_TRUE(fabsf(res.cx - exp_cx) <= 8.0f);
+    TEST_ASSERT_TRUE(fabsf(res.cy - exp_cy) <= 8.0f);
+    /* 框尺寸也对上了参考图的构图（目标就是参考图原尺寸） */
+    TEST_ASSERT_FLOAT_WITHIN(6.0f, 48.0f, res.w);
+    TEST_ASSERT_FLOAT_WITHIN(6.0f, 48.0f, res.h);
+    fixture_free(&f);
+}
+
+/* 3. 目标每帧移动 4px：连续 30 帧保持 TRACK，速度符号正确 */
+static void test_tracks_moving_target(void)
+{
+    fixture_t f;
+    fixture_init(&f);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_set_ref(f.ctx, &f.ref));
+
+    int x = 40;
+    int y = 40;
+    uint32_t now = 1000;
+    track_result_t res;
+    fill_bg();
+    draw_target(x, y, 48, 48);
+    for (uint32_t i = 0; i < 3; i++) {
+        process(&f, i, now, &res);
+        now += 33;
+    }
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_TRACK, res.state);
+
+    for (uint32_t i = 0; i < 30; i++) {
+        x += 4;
+        y += 2;
+        fill_bg();
+        draw_target(x, y, 48, 48);
+        process(&f, 3 + i, now, &res);
+        now += 33;
+        TEST_ASSERT_EQUAL_INT(TRACK_STATE_TRACK, res.state);
+        TEST_ASSERT_TRUE(res.valid);
+        TEST_ASSERT_TRUE(res.vx > 0.0f);
+        TEST_ASSERT_TRUE(res.vy > 0.0f);
+        TEST_ASSERT_TRUE(fabsf(res.cx - (float)(x + 24)) <= 12.0f);
+        TEST_ASSERT_TRUE(fabsf(res.cy - (float)(y + 24)) <= 12.0f);
+    }
+    /* 4px / 33ms ≈ 121 px/s，2px / 33ms ≈ 61 px/s */
+    TEST_ASSERT_FLOAT_WITHIN(60.0f, 121.0f, res.vx);
+    TEST_ASSERT_FLOAT_WITHIN(40.0f, 61.0f, res.vy);
+    fixture_free(&f);
+}
+
+/* 4. 目标缩小到 0.7 倍、放大到 1.4 倍仍能找到 */
+static void test_finds_scaled_target(void)
+{
+    const int sizes[2] = { 34, 67 };
+    for (int k = 0; k < 2; k++) {
+        fixture_t f;
+        fixture_init(&f);
+        TEST_ASSERT_EQUAL_INT(ESP_OK, track_set_ref(f.ctx, &f.ref));
+
+        fill_bg();
+        draw_target(90, 80, sizes[k], sizes[k]);
+        const float exp_cx = 90.0f + (float)sizes[k] * 0.5f;
+        const float exp_cy = 80.0f + (float)sizes[k] * 0.5f;
+
+        track_result_t res;
+        process(&f, 1, 1000, &res);
+        TEST_ASSERT_EQUAL_INT(TRACK_STATE_SEARCH, res.state);
+        TEST_ASSERT_TRUE(fabsf(res.cx - exp_cx) <= 8.0f);
+        TEST_ASSERT_TRUE(fabsf(res.cy - exp_cy) <= 8.0f);
+
+        process(&f, 2, 1033, &res);
+        process(&f, 3, 1066, &res);
+        TEST_ASSERT_EQUAL_INT(TRACK_STATE_TRACK, res.state);
+        TEST_ASSERT_TRUE(fabsf(res.cx - exp_cx) <= 8.0f);
+        TEST_ASSERT_TRUE(fabsf(res.cy - exp_cy) <= 8.0f);
+        fixture_free(&f);
+    }
+}
+
+/* 5. 同色但纹理不同的干扰物在 SEARCH 态被拒绝；真目标在场时锁真目标 */
+static void test_same_color_distractor_rejected(void)
+{
+    fixture_t f;
+    fixture_init(&f);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_set_ref(f.ctx, &f.ref));
+
+    track_result_t res;
+    for (uint32_t i = 0; i < 8; i++) {
+        fill_bg();
+        draw_distractor(200, 140, 60, 60);
+        process(&f, i, 1000 + 33u * i, &res);
+        TEST_ASSERT_EQUAL_INT(TRACK_STATE_SEARCH, res.state);
+        TEST_ASSERT_FALSE(res.valid);
+    }
+
+    fill_bg();
+    draw_distractor(200, 140, 60, 60);
+    draw_target(60, 40, 48, 48);
+    for (uint32_t i = 0; i < 3; i++) {
+        process(&f, 100 + i, 2000 + 33u * i, &res);
+    }
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_TRACK, res.state);
+    TEST_ASSERT_TRUE(fabsf(res.cx - 84.0f) <= 8.0f);
+    TEST_ASSERT_TRUE(fabsf(res.cy - 64.0f) <= 8.0f);
+    fixture_free(&f);
+}
+
+/* 6. 目标消失：先 LOST（保留上一框、不驱动云台），宽限期满退回 SEARCH */
+static void test_lost_then_search(void)
+{
+    track_cfg_t cfg;
+    track_default_cfg(&cfg);
+
+    fixture_t f;
+    fixture_init(&f);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_set_ref(f.ctx, &f.ref));
+
+    uint32_t now = 1000;
+    track_result_t res;
+    fill_bg();
+    draw_target(100, 60, 48, 48);
+    for (uint32_t i = 0; i < cfg.lock_frames; i++) {
+        process(&f, i, now, &res);
+        now += 33;
+    }
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_TRACK, res.state);
+    const float last_cx = res.cx;
+    const float last_cy = res.cy;
+
+    fill_bg();
+    process(&f, 100, now, &res);
+    now += 33;
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_LOST, res.state);
+    TEST_ASSERT_FALSE(res.valid);
+    TEST_ASSERT_EQUAL_UINT32(1, res.lost_frames);
+    TEST_ASSERT_FLOAT_WITHIN(1.0f, last_cx, res.cx);
+    TEST_ASSERT_FLOAT_WITHIN(1.0f, last_cy, res.cy);
+
+    for (uint32_t i = 1; i + 1 < cfg.lost_grace; i++) {
+        process(&f, 100 + i, now, &res);
+        now += 33;
+        TEST_ASSERT_EQUAL_INT(TRACK_STATE_LOST, res.state);
+        TEST_ASSERT_FALSE(res.valid);
+        TEST_ASSERT_FLOAT_WITHIN(1.0f, last_cx, res.cx);
+    }
+
+    process(&f, 200, now, &res);
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_SEARCH, res.state);
+    TEST_ASSERT_FALSE(res.valid);
+    TEST_ASSERT_EQUAL_UINT32(0, res.lost_frames);
+    fixture_free(&f);
+}
+
+/* 7. 丢失期间目标重新出现：直接回到 TRACK，不必重新锁定 */
+static void test_reacquire_within_grace(void)
+{
+    fixture_t f;
+    fixture_init(&f);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_set_ref(f.ctx, &f.ref));
+
+    uint32_t now = 1000;
+    track_result_t res;
+    fill_bg();
+    draw_target(100, 60, 48, 48);
+    for (uint32_t i = 0; i < 3; i++) {
+        process(&f, i, now, &res);
+        now += 33;
+    }
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_TRACK, res.state);
+
+    fill_bg();
+    process(&f, 10, now, &res);
+    now += 33;
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_LOST, res.state);
+
+    draw_target(100, 60, 48, 48);
+    process(&f, 11, now, &res);
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_TRACK, res.state);
+    TEST_ASSERT_TRUE(res.valid);
+    TEST_ASSERT_EQUAL_UINT32(0, res.lost_frames);
+    TEST_ASSERT_TRUE(fabsf(res.cx - 124.0f) <= 8.0f);
+    fixture_free(&f);
+}
+
+/* 8. 换参考图回到 SEARCH，清参考图回到 IDLE */
+static void test_set_and_clear_ref(void)
+{
+    fixture_t f;
+    fixture_init(&f);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_set_ref(f.ctx, &f.ref));
+
+    uint32_t now = 1000;
+    track_result_t res;
+    fill_bg();
+    draw_target(100, 60, 48, 48);
+    for (uint32_t i = 0; i < 3; i++) {
+        process(&f, i, now, &res);
+        now += 33;
+    }
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_TRACK, res.state);
+
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_set_ref(f.ctx, &f.ref));
+    process(&f, 10, now, &res);
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_SEARCH, res.state);
+    TEST_ASSERT_FALSE(res.valid);
+
+    track_clear_ref(f.ctx);
+    process(&f, 11, now, &res);
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_IDLE, res.state);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, res.cx);
+    fixture_free(&f);
+}
+
+/* 9. ctx 大小与参数校验 */
+static void test_ctx_and_args(void)
+{
+    const size_t sz = track_ctx_size(FW, FH);
+    TEST_ASSERT_TRUE(sz > 0);
+    TEST_ASSERT_TRUE(sz < 256u * 1024u);
+    TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)track_ctx_size(0, FH));
+    TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)track_ctx_size(FW, 16));
+
+    void *mem = malloc(sz);
+    TEST_ASSERT_NOT_NULL(mem);
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, track_init(NULL, sz, FW, FH, NULL));
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_SIZE, track_init(mem, sz - 1u, FW, FH, NULL));
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, track_init(mem, sz, 0, FH, NULL));
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, track_init(mem, sz, 16, 16, NULL));
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_init(mem, sz, FW, FH, NULL));
+
+    track_ctx_t *ctx = (track_ctx_t *)mem;
+    track_result_t res;
+    fill_bg();
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, track_process(NULL, s_frame, FW, FH, 1, 0, &res));
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, track_process(ctx, NULL, FW, FH, 1, 0, &res));
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, track_process(ctx, s_frame, FW, FH, 1, 0, NULL));
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, track_process(ctx, s_frame, 160, 120, 1, 0, &res));
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, track_set_ref(ctx, NULL));
+
+    track_ref_t bad;
+    memset(&bad, 0, sizeof(bad));
+    bad.w = 8;
+    bad.h = 8;
+    bad.aspect = 1.0f;
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, track_set_ref(ctx, &bad));
+
+    /* 下面这些只要求不崩 */
+    track_clear_ref(NULL);
+    track_set_cfg(NULL, NULL);
+    track_set_cfg(ctx, NULL);
+    track_default_cfg(NULL);
+
+    free(mem);
+}
+
+/* 10. 单帧耗时预算：320×240 在宿主机上 ≤ 3ms（S3 上 ≤ 30ms 的代理指标） */
+static void test_frame_budget(void)
+{
+    const int rounds = 50;
+    fixture_t f;
+    fixture_init(&f);
+
+    track_cfg_t cfg;
+    track_default_cfg(&cfg);
+    cfg.lock_frames = 255; /* 一直停在 SEARCH：全图多尺度扫描 + 位置/尺度细化，最重的一条路径 */
+    track_set_cfg(f.ctx, &cfg);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_set_ref(f.ctx, &f.ref));
+
+    track_result_t res;
+    fill_bg();
+    draw_target(120, 70, 48, 48);
+    double best = 1e9;
+    double sum = 0.0;
+    for (int i = 0; i < rounds; i++) {
+        double t0 = now_us();
+        process(&f, (uint32_t)i, 1000u + 33u * (uint32_t)i, &res);
+        double dt = now_us() - t0;
+        if (dt < best) {
+            best = dt;
+        }
+        sum += dt;
+    }
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_SEARCH, res.state);
+    printf("track_process 320x240 SEARCH(命中): min %.3f ms, avg %.3f ms\n", best / 1000.0, sum / rounds / 1000.0);
+    TEST_ASSERT_TRUE(best <= 3000.0);
+
+    /* 空场景的 SEARCH：只有全图扫描，没有细化。 */
+    fill_bg();
+    best = 1e9;
+    sum = 0.0;
+    for (int i = 0; i < rounds; i++) {
+        double t0 = now_us();
+        process(&f, 100u + (uint32_t)i, 3000u + 33u * (uint32_t)i, &res);
+        double dt = now_us() - t0;
+        if (dt < best) {
+            best = dt;
+        }
+        sum += dt;
+    }
+    printf("track_process 320x240 SEARCH(空):   min %.3f ms, avg %.3f ms\n", best / 1000.0, sum / rounds / 1000.0);
+    TEST_ASSERT_TRUE(best <= 3000.0);
+
+    /* TRACK 态：只在预测位置附近搜。 */
+    track_default_cfg(&cfg);
+    track_set_cfg(f.ctx, &cfg);
+    fill_bg();
+    draw_target(120, 70, 48, 48);
+    for (uint32_t i = 0; i < 3; i++) {
+        process(&f, i, 5000u + 33u * i, &res);
+    }
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_TRACK, res.state);
+    best = 1e9;
+    sum = 0.0;
+    for (int i = 0; i < rounds; i++) {
+        double t0 = now_us();
+        process(&f, 10u + (uint32_t)i, 5100u + 33u * (uint32_t)i, &res);
+        double dt = now_us() - t0;
+        if (dt < best) {
+            best = dt;
+        }
+        sum += dt;
+    }
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_TRACK, res.state);
+    printf("track_process 320x240 TRACK:        min %.3f ms, avg %.3f ms\n", best / 1000.0, sum / rounds / 1000.0);
+    TEST_ASSERT_TRUE(best <= 3000.0);
+    fixture_free(&f);
+}
+
+NATIVE_TEST_MAIN(
+    UnityDefaultTestRun(test_idle_without_ref, "test_idle_without_ref", __LINE__);
+    UnityDefaultTestRun(test_search_then_lock, "test_search_then_lock", __LINE__);
+    UnityDefaultTestRun(test_tracks_moving_target, "test_tracks_moving_target", __LINE__);
+    UnityDefaultTestRun(test_finds_scaled_target, "test_finds_scaled_target", __LINE__);
+    UnityDefaultTestRun(test_same_color_distractor_rejected, "test_same_color_distractor_rejected", __LINE__);
+    UnityDefaultTestRun(test_lost_then_search, "test_lost_then_search", __LINE__);
+    UnityDefaultTestRun(test_reacquire_within_grace, "test_reacquire_within_grace", __LINE__);
+    UnityDefaultTestRun(test_set_and_clear_ref, "test_set_and_clear_ref", __LINE__);
+    UnityDefaultTestRun(test_ctx_and_args, "test_ctx_and_args", __LINE__);
+    UnityDefaultTestRun(test_frame_budget, "test_frame_budget", __LINE__);
+)

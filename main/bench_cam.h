@@ -6,7 +6,7 @@
  *
  * 状态机见 docs/CAMERA_DESIGN.md 4.5.1：默认 on_demand，第一个流请求启动；
  * 预览 tab 不可见后保持 30 秒，切回则取消；流断开或快照消费者离开后 30 秒
- * 宽限；always 常开，off 永不启动。
+ * 宽限；always 常开，off 永不启动。追踪档位（RGB565 原始帧）见 4.5.2。
  */
 #ifndef BENCH_CAM_H
 #define BENCH_CAM_H
@@ -93,6 +93,34 @@ void bench_cam_get_status(telem_cam_status_t *out);
 
 /* 流任务启动等待用：state=on 才发送 MJPEG，fail/off 直接回 503。 */
 bench_cam_state_t bench_cam_state(void);
+
+/* ---- 追踪档位（track 任务侧） ---- */
+
+typedef struct {
+    const uint8_t *data;  /* RGB565 原始帧（小端 uint16，r5g6b5）；槽内存归 bench_cam */
+    uint16_t w, h;
+    uint32_t seq;         /* 帧序号，与该帧后续发布的 JPEG 共用 */
+} bench_cam_raw_t;
+
+/* 追踪模式开关（track 任务调用）。true：发布任务改用 RGB565 档位取帧，
+ * 原始帧拷进内部槽并唤醒等待者，自己不再发布 JPEG；false：回到现有 JPEG 档。
+ * 只置标志，任意任务调用都安全；真正的 deinit + 按另一档位 init 由
+ * cam_publish_task 在下一轮循环里完成。 */
+void bench_cam_set_track_mode(bool enable);
+bool bench_cam_track_mode(void);
+
+/* track 任务侧：阻塞等待一帧新的 RGB565 原始帧，wait_ms 超时返回 ESP_ERR_TIMEOUT。
+ * 返回的槽在 bench_cam_raw_release() 之前由调用方独占（可原地画框、编码）。
+ * 相机空闲（按需待机）时像快照一样触发启动；追踪模式没开时返回
+ * ESP_ERR_INVALID_STATE。单消费者：release() 不带参数，靠最近一次 acquire 记账。 */
+esp_err_t bench_cam_raw_acquire(bench_cam_raw_t *out, uint32_t wait_ms);
+void bench_cam_raw_release(void);
+
+/* track 任务侧：把（已画框的）JPEG 发布进现有发布缓冲并唤醒流任务。 */
+esp_err_t bench_cam_publish_jpeg(const uint8_t *jpg, size_t len, uint16_t w, uint16_t h, uint32_t seq);
+
+/* 两个原始帧槽都被 track 任务占用而丢掉的帧数（诊断用）。 */
+uint32_t bench_cam_raw_drops(void);
 
 #ifdef __cplusplus
 }

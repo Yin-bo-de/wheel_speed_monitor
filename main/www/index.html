@@ -12,8 +12,13 @@
   header h1 { font-size:18px; margin:0; }
   #status-dot { width:10px; height:10px; border-radius:50%; }
   .ok { background:#4caf50; } .warn { background:#ff9800; }
-  nav.tabs { display:flex; gap:4px; padding:8px 16px 0; max-width:1100px; margin:0 auto; }
+  nav.tabs { display:flex; flex-wrap:wrap; gap:4px; padding:8px 16px 0; max-width:1100px; margin:0 auto; }
   nav.tabs button { border-radius:6px 6px 0 0; border-bottom-color:transparent; font-size:13px; padding:7px 18px; }
+  /* tab 加到五个后窄屏会挤出一行横向滚动：收窄内边距并允许换行，点击区仍 ≥40px */
+  @media (max-width:520px) {
+    nav.tabs { padding:8px 8px 0; }
+    nav.tabs button { padding:9px 10px; min-height:40px; }
+  }
   nav.tabs button.active { background:var(--panel); border-color:var(--border); border-bottom-color:var(--panel); color:#fff; font-weight:600; }
   main { max-width:1100px; margin:0 auto; padding:12px; }
   h2 { font-size:15px; margin:16px 0 8px; color:var(--dim); }
@@ -38,6 +43,8 @@
   .cfg-grid input[type=range] { padding:0; }
   button { background:#2d2d2d; color:var(--text); border:1px solid var(--border); border-radius:4px; padding:6px 12px; cursor:pointer; font-size:12px; }
   button:hover { background:#3a3a3a; }
+  button:disabled { opacity:0.45; cursor:default; }
+  button:disabled:hover { background:#2d2d2d; }
   .en { display:flex; gap:8px; margin:4px 0; align-items:center; font-size:12px; }
   .en input { vertical-align:middle; }
   label { font-size:12px; }
@@ -130,6 +137,26 @@
   select { width:100%; background:#222; color:var(--text); border:1px solid var(--border);
     border-radius:4px; padding:4px 6px; }
 
+  /* ---- 物体跟随 ---- */
+  .trk-file { display:block; width:100%; max-width:100%; margin-bottom:8px; font-size:12px; color:var(--dim); }
+  /* touch-action:none：手指在画布上拖的是选框，不能顺带把页面滚走 */
+  .trk-canvas { display:block; width:100%; height:auto; background:#000; border:1px solid var(--border);
+    border-radius:6px; touch-action:none; cursor:crosshair; }
+  .trk-row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-top:8px; }
+  .trk-row button { padding:9px 14px; min-height:40px; }
+  .trk-msg { margin-top:6px; font-size:12px; color:var(--dim); overflow-wrap:anywhere; }
+  .trk-msg.err { color:#ff7f7f; }
+  .trk-msg.ok { color:#7fdc7f; }
+  /* 参考图只有 ≤96×96，放大显示时保持像素边界，看得出设备到底存了什么 */
+  .trk-ref { display:block; margin-top:8px; width:160px; max-width:100%; height:auto;
+    image-rendering:pixelated; background:#000; border:1px solid var(--border); border-radius:6px; }
+  .trk-ref[hidden] { display:none; }
+  /* .row 是 display:flex，作者样式会盖掉 UA 的 [hidden]，得显式写一条 */
+  #trk-err-row[hidden] { display:none; }
+  .badge.search { background:#17364a; color:#7fc8ff; }
+  .badge.track { background:#1e3a1e; color:#7fdc7f; }
+  .badge.lost { background:#4a1e1e; color:#ff7f7f; }
+
   /* ---- 固件升级 ---- */
   .ota-row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-top:8px; font-size:12px; }
   .ota-file { font-size:11px; color:var(--dim); overflow-wrap:anywhere; }
@@ -175,6 +202,7 @@
 <nav class="tabs">
   <button class="tab active" data-tab="monitor">监测</button>
   <button class="tab" data-tab="camera">图传</button>
+  <button class="tab" data-tab="tracker">物体跟随</button>
   <button class="tab" data-tab="settings">设置</button>
   <button class="tab" data-tab="logs">日志</button>
 </nav>
@@ -249,6 +277,47 @@
     <p class="hint">按需采集：打开本页预览才启动相机；离开本页后流和采集保持 30 秒，
       30 秒内切回不断流。原始快照与录制都不带叠加，叠加层由浏览器绘制；
       停止录制后优先走系统分享保存（可直接存入手机相册），不支持时退回浏览器下载。</p>
+  </div>
+</section>
+
+<section id="view-tracker" hidden>
+  <div class="card">
+    <h2>跟随状态 <span class="note" id="trk-hint"></span></h2>
+    <div class="servo-head">
+      <b>跟踪器</b>
+      <span class="badge idle" id="trk-state">—</span>
+      <span class="note" id="trk-ref-note"></span>
+    </div>
+    <div class="row"><span>score</span><b id="trk-score">—</b><span>ncc</span><b id="trk-ncc">—</b></div>
+    <div class="row"><span>fps</span><b id="trk-fps">—</b><span>丢失计数</span><b id="trk-lost">—</b></div>
+    <div class="row"><span>取帧丢帧</span><b id="trk-drops">—</b></div>
+    <div class="row"><span>云台 yaw</span><b id="trk-yaw">—</b><span>pitch</span><b id="trk-pitch">—</b></div>
+    <div class="row"><span>目标框</span><b id="trk-box">—</b></div>
+    <div class="row"><span>目标速度</span><b id="trk-vel">—</b><span>hist</span><b id="trk-hist">—</b></div>
+    <div class="row"><span>参考图</span><b id="trk-refsize">—</b></div>
+    <div class="row" id="trk-err-row" hidden><span>错误</span><b class="slip" id="trk-err"></b></div>
+    <div class="trk-row">
+      <button id="trk-start" type="button" disabled>开始跟随</button>
+      <button id="trk-stop" type="button" disabled>停止跟随</button>
+      <button id="trk-clear" type="button" disabled>清除参考图</button>
+    </div>
+    <p class="hint">设备把绿框直接画进上面的视频画面，没有绿框时先确认已上传参考图并点了「开始跟随」。
+      云台到底跟 IMU 姿态还是跟被跟踪物体，在设置页「物体跟随配置」的「云台跟随来源」里切。</p>
+  </div>
+
+  <div class="card" style="margin-top:12px">
+    <h2>参考图 <span class="note">(选图 → 拖框 → 上传)</span></h2>
+    <input type="file" id="trk-file" class="trk-file" accept="image/*">
+    <canvas id="trk-canvas" class="trk-canvas" width="320" height="240"></canvas>
+    <div class="trk-row">
+      <button id="trk-full" type="button" disabled>用整张图</button>
+      <button id="trk-upload" type="button" disabled>上传为参考图</button>
+    </div>
+    <div class="trk-msg" id="trk-msg"></div>
+    <img id="trk-ref" class="trk-ref" alt="设备上的参考图" hidden>
+    <p class="hint">选框内拖动是移动，框外拖动是重画一个。裁剪后缩到长边 ≤96、短边 ≥16（保持比例），
+      转成 RGB565 小端原始像素上传；distinct 越低说明目标纹理越少，跟踪越容易丢，
+      挑纹理明显的物体（花纹、标志、边缘）效果最好。</p>
   </div>
 </section>
 
@@ -461,6 +530,33 @@
       发热和功耗更高。SVGA 只建议观察用。</p>
   </div>
 
+  <div class="card" style="margin-top:12px" data-echo-group="track">
+    <h2>物体跟随配置 <span class="note">(NVS 持久化)</span></h2>
+    <div class="cfg-grid">
+      <div style="grid-column:1/-1"><label>云台跟随来源</label>
+        <select id="track-src">
+          <option value="0" selected>IMU 姿态跟随</option>
+          <option value="1">物体跟随</option>
+          <option value="2">关闭</option>
+        </select>
+      </div>
+    </div>
+    <div class="cfg-grid" style="margin-top:8px">
+      <div><label>视场角(°，30–120)</label><input id="track-fov" type="number" min="30" max="120" step="1" value="65"></div>
+      <div><label>Kp (0–10)</label><input id="track-kp" type="number" min="0" max="10" step="0.1" value="2"></div>
+      <div><label>Kd (0–2)</label><input id="track-kd" type="number" min="0" max="2" step="0.01" value="0.1"></div>
+      <div><label>最大角速度(°/s，5–180)</label><input id="track-max-rate" type="number" min="5" max="180" step="1" value="60"></div>
+      <div><label>死区(px，0–40)</label><input id="track-deadband" type="number" min="0" max="40" step="1" value="6"></div>
+      <div><label>score 门槛(0.1–0.9)</label><input id="track-score-thr" type="number" min="0.1" max="0.9" step="0.01" value="0.35"></div>
+      <div><label>NCC 门槛(0.1–0.95)</label><input id="track-ncc-thr" type="number" min="0.1" max="0.95" step="0.01" value="0.55"></div>
+      <div><label>跟踪帧率分频(1–8)</label><input id="track-stream-div" type="number" min="1" max="8" step="1" value="2"></div>
+    </div>
+    <div style="margin-top:8px"><button id="track-apply">应用物体跟随配置</button></div>
+    <p class="hint">来源选「物体跟随」后，云台跟着被跟踪物体的画面偏差转；参考图没上传或跟踪没启动时，
+      云台不会跟着物体动（先看物体跟随页的状态）。score / NCC 门槛调高更不容易误锁，
+      调低更容易跟上但会锁错。帧率分频是每隔几帧做一次跟踪，值越大越省 CPU、框越卡。</p>
+  </div>
+
   <div class="card" style="margin-top:12px" id="ota-card">
     <h2>固件升级 <span class="note">(无线 OTA，升级时请勿断电)</span></h2>
     <div class="row"><span>当前版本</span><b id="ota-cur">—</b></div>
@@ -548,7 +644,7 @@ const DETENT_TOL_US = 20;
 let ws = null, reconnect = 0, lastFrame = null, activeTab = "monitor";
 const hist = { t: [], rpm: [[], [], [], []] };
 /* 用户正在编辑的卡片组：回显先跳过，免得 100ms 一帧把输入踩掉 */
-const dirty = { cfg: false, sim: false, servo: false, auto: false, rc: false, cam: false };
+const dirty = { cfg: false, sim: false, servo: false, auto: false, rc: false, cam: false, track: false };
 
 /* 画面回传运行时状态。camStreaming 只是本地缓存，是否真的还有流以
  * 服务端 sys.cam.streaming 为准；本地只用来避免重复设置 <img src>。 */
@@ -579,6 +675,20 @@ const REC_MIME = (() => {
 const CAM_ROTATION_KEY = "wheelCamRotation";
 const CAM_DEFAULT_ASPECT = 4 / 3;
 const CAM_OVERLAY_NAMES = ["轮速", "舵机", "遥控", "系统"];
+
+/* ---- 物体跟随 ---- */
+/* 参考图约束（固件契约）：16 ≤ W,H ≤ 96，RGB565 小端 uint16 */
+const TRK_MIN = 16, TRK_MAX = 96;
+const TRK_VIEW_MAX = 720;    /* 选框画布长边上限：手机 12MP 原图不必按原尺寸铺 */
+const TRK_WORK_MAX = 2048;   /* 裁剪中间画布长边上限：原图直接画会吃掉几十 MB 内存 */
+const TRK_STATE_TEXT = { idle: "空闲", search: "搜索中", track: "已锁定", lost: "丢失" };
+const TRK_STATE_CLASS = { idle: "idle", search: "search", track: "track", lost: "lost" };
+let trkImg = null, trkImgUrl = null;   /* 已解码的选图与它的 object URL */
+let trkSel = null;                     /* 选框，源图像素坐标 */
+let trkDrag = null;                    /* 进行中的拖拽 */
+let trkLast = null;                    /* 最近一帧 tracker 遥测 */
+let trkBusy = false;                   /* 上传中 */
+let trkMissing = false;                /* 固件没上报 tracker 块（已提示过） */
 
 function $(id) { return document.getElementById(id); }
 function fmt(x, d) { return (x === null || x === undefined || isNaN(x)) ? "—" : Number(x).toFixed(d); }
@@ -700,9 +810,13 @@ function buildPanels() {
   }
 }
 
+/* 图传和物体跟随两页共用同一套预览元素与同一条 MJPEG 流：两个 tab 都算"相机页" */
+function camTabActive() { return activeTab === "camera" || activeTab === "tracker"; }
+
 function showTab(name) {
   const prev = activeTab;
-  if (name !== "camera" && camIsFullscreen()) camExitFullscreen();
+  const camActive = (name === "camera" || name === "tracker");
+  if (!camActive && camIsFullscreen()) camExitFullscreen();
   activeTab = name;
   if (name === "settings") otaRefresh();
   document.querySelectorAll("nav.tabs button").forEach(b => b.classList.toggle("active", b.dataset.tab === name));
@@ -711,24 +825,30 @@ function showTab(name) {
    * 监测页没有持续读取的资源，可以正常 display:none。 */
   $("view-monitor").hidden = (name !== "monitor");
   $("view-camera").hidden = false;
-  $("view-camera").classList.toggle("tab-passive", name !== "camera");
+  $("view-camera").classList.toggle("tab-passive", !camActive);
+  $("view-tracker").hidden = (name !== "tracker");
   $("view-settings").hidden = (name !== "settings");
   $("view-logs").hidden = (name !== "logs");
   if (prev !== name) {
     if (name === "logs") logsTabEnter();
     if (prev === "logs") logsTabLeave();
-    camSendPreview(name === "camera");
-    if (name === "camera") {
+    camSendPreview(camActive);
+    if (camActive) {
       camSyncView();
     } else {
       camPollStop();
     }
   }
+  /* 物体跟随页：拉一次设备上的参考图缩略图；画布在隐藏时量不到宽度，切回来重画 */
+  if (name === "tracker") {
+    trkRefRefresh();
+    trkDrawCanvas();
+  }
   /* canvas 在隐藏/移出布局时 clientWidth 为 0，切回来必须重算尺寸再重画 */
   if (name === "monitor") {
     drawChart();
   }
-  if (name === "camera") {
+  if (camActive) {
     camUpdateViewGeometry();
   }
 }
@@ -770,6 +890,7 @@ function applyFrame(f) {
   const servo = f.collectors && f.collectors.find(c => c.type === "servo");
   const autoServo = f.collectors && f.collectors.find(c => c.type === "servo_auto");
   const rc = f.collectors && f.collectors.find(c => c.type === "rc");
+  const tracker = f.collectors && f.collectors.find(c => c.type === "tracker");
 
   if (wheels) $("src").textContent = (wheels.src === "sim") ? "模拟" : "PCNT 霍尔";
   else if (servo) $("src").textContent = (servo.src === "sim") ? "模拟" : "LEDC";
@@ -788,6 +909,10 @@ function applyFrame(f) {
   if (servo) renderServo(servo);
   if (autoServo) renderAutoServo(autoServo);
   if (rc) renderRc(rc);
+  if (tracker) renderTracker(tracker);
+  else renderTrackerMissing();
+  /* 配置回显与遥测块在不在无关：旧固件没有 tracker 块时这些字段照样可能回显 */
+  trkEchoCfg(f, tracker);
 
   if (wheels) {
     const t = f.t || 0;
@@ -798,7 +923,7 @@ function applyFrame(f) {
     if (activeTab === "monitor") drawChart();
   }
   if (f.sys && f.sys.cam) camUpdate(f.sys.cam);
-  if (activeTab === "camera") drawCamOverlay();
+  if (camTabActive()) drawCamOverlay();
 }
 
 function renderWheels(wheels) {
@@ -1112,7 +1237,7 @@ function camSetHint(text) {
 }
 
 function camStartStream(force) {
-  if (camStatic || activeTab !== "camera" || document.hidden) return;
+  if (camStatic || !camTabActive() || document.hidden) return;
   const img = $("cam-view");
   if (!force && img.getAttribute("src")) return;
   camStreaming = true;
@@ -1133,7 +1258,7 @@ function camStopStream() {
 function camSyncView() {
   if (otaInProgress) return;
   if (camStatic) { camPollStart(); return; }
-  if (activeTab !== "camera" || document.hidden) return;
+  if (!camTabActive() || document.hidden) return;
   if (lastCam && lastCam.state === "off") { camSetHint("相机已关闭"); return; }
   const img = $("cam-view");
   if (lastCam && lastCam.streaming && img.getAttribute("src")) return;
@@ -1143,7 +1268,7 @@ function camSyncView() {
 
 function camWatchdog() {
   if (otaInProgress) return;
-  if (camStatic || activeTab !== "camera" || document.hidden || !lastCam) return;
+  if (camStatic || !camTabActive() || document.hidden || !lastCam) return;
   if (lastCam.streaming) return;
   if (lastCam.state === "off") { camSetHint("相机已关闭"); return; }
   if (lastCam.state === "init") { camSetHint("相机启动中…"); return; }
@@ -1227,7 +1352,7 @@ function camUpdate(cam) {
   if (recRecorder && !camIsOn()) camRecStop();
   camRecUpdateBtn();
 
-  if (activeTab === "camera" && !document.hidden && !camStatic) camWatchdog();
+  if (camTabActive() && !document.hidden && !camStatic) camWatchdog();
 }
 
 function camMask(ids) {
@@ -1395,7 +1520,7 @@ function camRecToggle() {
 }
 
 function camPollStart() {
-  if (!camStatic || activeTab !== "camera" || document.hidden || camPollTimer) return;
+  if (!camStatic || !camTabActive() || document.hidden || camPollTimer) return;
   camPollSnapshot();
 }
 
@@ -1405,7 +1530,7 @@ function camPollStop() {
 
 async function camPollSnapshot() {
   camPollTimer = null;
-  if (!camStatic || activeTab !== "camera" || document.hidden) return;
+  if (!camStatic || !camTabActive() || document.hidden) return;
   try {
     const r = await fetch("/cam/snapshot?t=" + Date.now(), { cache: "no-store" });
     if (r.ok) {
@@ -1425,7 +1550,7 @@ async function camPollSnapshot() {
   } catch (_) {
     camSetHint("快照请求失败");
   }
-  if (camStatic && activeTab === "camera" && !document.hidden) {
+  if (camStatic && camTabActive() && !document.hidden) {
     /* 失败/关闭时不要 1Hz 追着重试；正常轮询 1Hz 就能喂住 30 秒宽限。 */
     const delay = (lastCam && (lastCam.state === "fail" || lastCam.state === "off")) ? 5000 : 1000;
     camPollTimer = setTimeout(camPollSnapshot, delay);
@@ -1477,7 +1602,7 @@ function drawCamOverlay() {
   const W = cv.width / dpr, H = cv.height / dpr;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, W, H);
-  if (!lastFrame || activeTab !== "camera") return;
+  if (!lastFrame || !camTabActive()) return;
 
   const f = lastFrame;
   const mask = (lastCam && lastCam.overlay !== undefined) ? lastCam.overlay : 15;
@@ -1611,6 +1736,345 @@ function camToggleFullscreen() {
   }
 }
 
+/* ---- 物体跟随 ---- */
+
+function trkSetMsg(text, cls) {
+  const el = $("trk-msg");
+  el.textContent = text || "";
+  el.className = "trk-msg" + (cls ? " " + cls : "");
+}
+
+function trkClamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+/* 裁剪后缩放：长边 ≤96、短边 ≥16，保持比例取整。比例极端（长边/短边 > 6）
+ * 时两条约束不可能同时成立，只能各自夹到边界，尺寸会略偏离原始比例。 */
+function trkTargetSize(sw, sh) {
+  const long = Math.max(sw, sh), short = Math.min(sw, sh);
+  let s = 1;
+  if (long > TRK_MAX) s = TRK_MAX / long;
+  if (short * s < TRK_MIN) s = TRK_MIN / short;
+  let w = Math.max(1, Math.round(sw * s)), h = Math.max(1, Math.round(sh * s));
+  const distorted = w > TRK_MAX || h > TRK_MAX || w < TRK_MIN || h < TRK_MIN;
+  w = trkClamp(w, TRK_MIN, TRK_MAX);
+  h = trkClamp(h, TRK_MIN, TRK_MAX);
+  return { w, h, distorted };
+}
+
+/* RGBA → RGB565 小端 uint16（r5g6b5，byte0 为低字节） */
+function trkToRgb565(rgba) {
+  const n = rgba.length >> 2;
+  const out = new Uint8Array(n * 2);
+  for (let p = 0, i = 0; p < n; p++, i += 4) {
+    const v = ((rgba[i] >> 3) << 11) | ((rgba[i + 1] >> 2) << 5) | (rgba[i + 2] >> 3);
+    out[p * 2] = v & 0xff;
+    out[p * 2 + 1] = (v >> 8) & 0xff;
+  }
+  return out;
+}
+
+/* 选区 → 目标尺寸的 RGBA。逐步减半而不是一次性缩小：drawImage 大比例缩小
+ * 只做一次双线性采样，参考图一糊跟踪就容易丢。 */
+function trkCropPixels(img, sel, w, h) {
+  const k = Math.min(1, TRK_WORK_MAX / Math.max(sel.w, sel.h));
+  let cw = Math.max(w, Math.round(sel.w * k)), ch = Math.max(h, Math.round(sel.h * k));
+  let cur = document.createElement("canvas");
+  cur.width = cw; cur.height = ch;
+  cur.getContext("2d").drawImage(img, sel.x, sel.y, sel.w, sel.h, 0, 0, cw, ch);
+  while (cw > w * 2 || ch > h * 2) {
+    const nw = Math.max(w, Math.round(cw / 2)), nh = Math.max(h, Math.round(ch / 2));
+    if (nw === cw && nh === ch) break;
+    const next = document.createElement("canvas");
+    next.width = nw; next.height = nh;
+    const nctx = next.getContext("2d");
+    nctx.imageSmoothingEnabled = true;
+    nctx.drawImage(cur, 0, 0, cw, ch, 0, 0, nw, nh);
+    cur = next; cw = nw; ch = nh;
+  }
+  const out = document.createElement("canvas");
+  out.width = w; out.height = h;
+  const octx = out.getContext("2d", { willReadFrequently: true });
+  octx.imageSmoothingEnabled = true;
+  octx.drawImage(cur, 0, 0, cw, ch, 0, 0, w, h);
+  return octx.getImageData(0, 0, w, h).data;
+}
+
+function trkFitCanvas() {
+  const cv = $("trk-canvas");
+  if (!trkImg) { cv.width = 320; cv.height = 240; return; }
+  const k = Math.min(1, TRK_VIEW_MAX / Math.max(trkImg.naturalWidth, trkImg.naturalHeight));
+  cv.width = Math.max(1, Math.round(trkImg.naturalWidth * k));
+  cv.height = Math.max(1, Math.round(trkImg.naturalHeight * k));
+}
+
+function trkDrawCanvas() {
+  const cv = $("trk-canvas");
+  if (!cv) return;
+  const ctx = cv.getContext("2d");
+  const W = cv.width, H = cv.height;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  if (!trkImg) {
+    ctx.fillStyle = "#151515"; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "#777"; ctx.font = "14px sans-serif";
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText("选一张照片开始", W / 2, H / 2);
+    return;
+  }
+  ctx.drawImage(trkImg, 0, 0, W, H);
+  if (!trkSel) return;
+  /* 选框按画布像素画；线宽换算回屏幕像素，容器宽度变化后粗细不变 */
+  const kx = W / trkImg.naturalWidth, ky = H / trkImg.naturalHeight;
+  const px = W / Math.max(1, cv.clientWidth || W);
+  const x = trkSel.x * kx, y = trkSel.y * ky, w = trkSel.w * kx, h = trkSel.h * ky;
+  ctx.fillStyle = "rgba(0,0,0,0.5)";
+  ctx.beginPath(); ctx.rect(0, 0, W, H); ctx.rect(x, y, w, h); ctx.fill("evenodd");
+  ctx.strokeStyle = "#4caf50"; ctx.lineWidth = 2 * px;
+  ctx.strokeRect(x, y, w, h);
+  const hs = 6 * px;
+  ctx.fillStyle = "#4caf50";
+  [[x, y], [x + w, y], [x, y + h], [x + w, y + h]].forEach(c => {
+    ctx.fillRect(c[0] - hs, c[1] - hs, hs * 2, hs * 2);
+  });
+}
+
+/* 事件坐标 → 源图像素；触摸与鼠标走同一条换算 */
+function trkPoint(e) {
+  const r = $("trk-canvas").getBoundingClientRect();
+  const t = (e.touches && e.touches[0]) || (e.changedTouches && e.changedTouches[0]) || e;
+  return {
+    x: trkClamp((t.clientX - r.left) / (r.width || 1) * trkImg.naturalWidth, 0, trkImg.naturalWidth),
+    y: trkClamp((t.clientY - r.top) / (r.height || 1) * trkImg.naturalHeight, 0, trkImg.naturalHeight),
+  };
+}
+
+/* 框内按下 = 平移，框外按下 = 重画一个 */
+function trkDragStart(pt) {
+  const s = trkSel;
+  if (s && pt.x >= s.x && pt.x <= s.x + s.w && pt.y >= s.y && pt.y <= s.y + s.h) {
+    trkDrag = { mode: "move", ox: pt.x - s.x, oy: pt.y - s.y, sel: { x: s.x, y: s.y, w: s.w, h: s.h } };
+  } else {
+    trkDrag = { mode: "new", ax: pt.x, ay: pt.y };
+  }
+}
+
+function trkDragMove(pt) {
+  const d = trkDrag;
+  if (!d || !trkImg) return;
+  const iw = trkImg.naturalWidth, ih = trkImg.naturalHeight;
+  if (d.mode === "move") {
+    trkSel = {
+      x: trkClamp(pt.x - d.ox, 0, Math.max(0, iw - d.sel.w)),
+      y: trkClamp(pt.y - d.oy, 0, Math.max(0, ih - d.sel.h)),
+      w: d.sel.w, h: d.sel.h,
+    };
+  } else {
+    trkSel = {
+      x: Math.min(d.ax, pt.x), y: Math.min(d.ay, pt.y),
+      w: Math.max(1, Math.abs(pt.x - d.ax)), h: Math.max(1, Math.abs(pt.y - d.ay)),
+    };
+  }
+  trkDrawCanvas();
+}
+
+function trkDragEnd() {
+  if (!trkDrag) return;
+  trkDrag = null;
+  trkUpdateButtons();
+}
+
+/* 默认给一个居中的六成选框：先看到框在哪，再去拖 */
+function trkResetSel() {
+  const iw = trkImg.naturalWidth, ih = trkImg.naturalHeight;
+  const w = Math.max(1, Math.round(iw * 0.6)), h = Math.max(1, Math.round(ih * 0.6));
+  trkSel = { x: Math.round((iw - w) / 2), y: Math.round((ih - h) / 2), w, h };
+}
+
+function trkSelAll() {
+  if (!trkImg) return;
+  trkSel = { x: 0, y: 0, w: trkImg.naturalWidth, h: trkImg.naturalHeight };
+  trkDrawCanvas();
+}
+
+function trkOnFile() {
+  const f = $("trk-file").files[0];
+  trkImg = null; trkSel = null; trkDrag = null;
+  if (trkImgUrl) { URL.revokeObjectURL(trkImgUrl); trkImgUrl = null; }
+  trkFitCanvas();
+  trkDrawCanvas();
+  trkUpdateButtons();
+  if (!f) { trkSetMsg(""); return; }
+  trkSetMsg("正在解码图片…");
+  const url = URL.createObjectURL(f);
+  trkImgUrl = url;
+  const img = new Image();
+  img.onload = () => {
+    if (trkImgUrl !== url) return;   /* 解码期间又换了文件 */
+    trkImg = img;
+    trkResetSel();
+    trkFitCanvas();
+    trkDrawCanvas();
+    trkUpdateButtons();
+    trkSetMsg(`已载入 ${img.naturalWidth}×${img.naturalHeight}，拖动调整选框后点「上传为参考图」`);
+  };
+  img.onerror = () => {
+    if (trkImgUrl !== url) return;
+    URL.revokeObjectURL(url); trkImgUrl = null;
+    trkSetMsg("这张图解不开，换一张试试（JPG / PNG / WebP）", "err");
+  };
+  img.src = url;
+}
+
+/* 按钮是否可用只看遥测里的实际状态：没有参考图时「开始跟随」没有意义，
+ * 没在跟随时「停止跟随」同样没有意义。 */
+function trkUpdateButtons() {
+  const t = trkLast;
+  const hasRef = !!(t && t.has_ref);
+  const on = !!(t && t.enabled);
+  $("trk-start").disabled = trkBusy || !hasRef || on;
+  $("trk-stop").disabled = trkBusy || !on;
+  $("trk-clear").disabled = trkBusy || !hasRef;
+  $("trk-full").disabled = trkBusy || !trkImg;
+  $("trk-upload").disabled = trkBusy || !trkImg || !trkSel;
+}
+
+/* 设备上的参考图缩略图；没有参考图时端点回 404，隐藏掉不留破图标 */
+function trkRefRefresh() {
+  const img = $("trk-ref");
+  if (!img) return;
+  img.onload = () => { img.hidden = false; };
+  img.onerror = () => { img.hidden = true; };
+  img.src = "/api/track/ref.jpg?t=" + Date.now();
+}
+
+async function trkUpload() {
+  if (!trkImg || !trkSel || trkBusy) return;
+  const sel = { x: trkSel.x, y: trkSel.y, w: trkSel.w, h: trkSel.h };
+  const { w, h, distorted } = trkTargetSize(sel.w, sel.h);
+  trkBusy = true;
+  trkUpdateButtons();
+  trkSetMsg(`正在上传 ${w}×${h}（${w * h * 2} 字节）…`);
+  try {
+    const body = trkToRgb565(trkCropPixels(trkImg, sel, w, h));
+    const r = await fetch(`/api/track/ref?w=${w}&h=${h}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body,
+      cache: "no-store",
+    });
+    /* 成功与拒绝都是 HTTP 200，必须看 ok；非 2xx 单独报状态码 */
+    let j = null;
+    try { j = await r.json(); } catch (_) {}
+    if (!r.ok) {
+      trkSetMsg(`上传失败：HTTP ${r.status}` + (j && j.err ? `（${j.err}）` : ""), "err");
+    } else if (j && j.ok) {
+      trkSetMsg(`参考图已上传：${j.w ?? w}×${j.h ?? h}，distinct ${fmt(j.distinct, 2)}` +
+        (distorted ? "（选框比例太极端，尺寸已夹到 16–96，比例略有变形）" : ""), "ok");
+      trkRefRefresh();
+    } else {
+      trkSetMsg("设备拒绝了这张参考图：" + ((j && j.err) || "未给出原因"), "err");
+    }
+  } catch (e) {
+    trkSetMsg("上传请求失败：" + ((e && e.message) || e), "err");
+  } finally {
+    trkBusy = false;
+    trkUpdateButtons();
+  }
+}
+
+function trkCmd(cmd) {
+  send({ type: "track_cmd", cmd });
+}
+
+function trkClearRef() {
+  trkCmd("clear");
+  const img = $("trk-ref");
+  img.hidden = true;
+  img.removeAttribute("src");
+  trkSetMsg("已请求清除参考图");
+}
+
+function renderTracker(t) {
+  trkLast = t;
+  trkMissing = false;
+  $("trk-hint").textContent = "";
+  const badge = $("trk-state");
+  badge.textContent = t.enabled ? (TRK_STATE_TEXT[t.state] || t.state || "—") : "未启用";
+  badge.className = "badge " + (t.enabled && TRK_STATE_CLASS[t.state] ? t.state : "idle");
+  $("trk-score").textContent = fmt(t.score, 2);
+  $("trk-ncc").textContent = fmt(t.ncc, 2);
+  $("trk-fps").textContent = fmt(t.fps, 1);
+  $("trk-lost").textContent = t.lost ?? 0;
+  $("trk-drops").textContent = t.drops ?? 0;
+  $("trk-yaw").textContent = fmt(t.yaw, 1) + "°";
+  $("trk-pitch").textContent = fmt(t.pitch, 1) + "°";
+  $("trk-box").textContent = (t.w > 0 && t.h > 0)
+    ? `中心 ${fmt(t.cx, 0)},${fmt(t.cy, 0)} · ${fmt(t.w, 0)}×${fmt(t.h, 0)}` : "—";
+  $("trk-vel").textContent = `${fmt(t.vx, 1)}, ${fmt(t.vy, 1)}`;
+  $("trk-hist").textContent = fmt(t.hist, 2);
+  $("trk-refsize").textContent = t.has_ref
+    ? `${t.ref_w ?? "?"}×${t.ref_h ?? "?"} · distinct ${fmt(t.distinct, 2)}` : "无";
+  $("trk-ref-note").textContent = t.has_ref ? "" : "设备上还没有参考图";
+  const err = t.err ? String(t.err) : "";
+  $("trk-err").textContent = err;
+  $("trk-err-row").hidden = !err;
+  trkUpdateButtons();
+}
+
+/* 旧固件（或没编译该功能）帧里没有 tracker 块：把面板说清楚，别让按钮一直灰着没解释 */
+function renderTrackerMissing() {
+  if (trkMissing) return;
+  trkMissing = true;
+  trkLast = null;
+  $("trk-state").textContent = "无遥测";
+  $("trk-state").className = "badge idle";
+  $("trk-hint").textContent = "设备没有上报 tracker 遥测（固件过旧或未启用该功能）";
+  $("trk-ref-note").textContent = "";
+  ["trk-score", "trk-ncc", "trk-fps", "trk-lost", "trk-drops", "trk-yaw", "trk-pitch",
+   "trk-box", "trk-vel", "trk-hist", "trk-refsize"].forEach(id => { $(id).textContent = "—"; });
+  $("trk-err-row").hidden = true;
+  trkUpdateButtons();
+}
+
+/* 配置回显：固件把配置随遥测帧带回来（get_cfg 是空操作）。tracker 块里约定
+ * 的字段没说挂在哪，按几个可能的位置依次找；一个都没有（旧固件）就保留表单
+ * 里的默认值，不把空值写进去。 */
+function trkEchoCfg(f, t) {
+  if (dirty.track) return;
+  const srcs = [t && t.cfg, f.sys && f.sys.track, f.sys && f.sys.track_cfg, f.cfg, t]
+    .filter(s => s && typeof s === "object");
+  const pick = k => {
+    for (const s of srcs) if (typeof s[k] === "number") return s[k];
+    return undefined;
+  };
+  const src = $("track-src");
+  const v = pick("auto_src");
+  if (v !== undefined && document.activeElement !== src) src.value = String(Math.round(v));
+  echoNum($("track-fov"), pick("track_fov_deg") ?? 65);
+  echoNum($("track-kp"), pick("track_kp") ?? 2);
+  echoNum($("track-kd"), pick("track_kd") ?? 0.1);
+  echoNum($("track-max-rate"), pick("track_max_rate") ?? 60);
+  echoNum($("track-deadband"), pick("track_deadband_px") ?? 6);
+  echoNum($("track-score-thr"), pick("track_score_thr") ?? 0.35);
+  echoNum($("track-ncc-thr"), pick("track_ncc_thr") ?? 0.55);
+  echoNum($("track-stream-div"), pick("track_stream_div") ?? 2);
+}
+
+function applyTrackCfg() {
+  send({
+    type: "set_cfg",
+    auto_src: parseInt($("track-src").value, 10),
+    track_fov_deg: parseFloat($("track-fov").value),
+    track_kp: parseFloat($("track-kp").value),
+    track_kd: parseFloat($("track-kd").value),
+    track_max_rate: parseFloat($("track-max-rate").value),
+    track_deadband_px: parseFloat($("track-deadband").value),
+    track_score_thr: parseFloat($("track-score-thr").value),
+    track_ncc_thr: parseFloat($("track-ncc-thr").value),
+    track_stream_div: parseInt($("track-stream-div").value, 10),
+  });
+  dirty.track = false;
+}
+
 function connectWS() {
   ws = new WebSocket(WS_URL);
   ws.onopen = () => {
@@ -1621,7 +2085,7 @@ function connectWS() {
      * 持续校准漂移。 */
     send({ type: "log_clock", ts: Date.now() });
     /* 断线重连后按当前 tab 补发预览状态，避免服务端还停在不可见计时里。 */
-    camSendPreview(activeTab === "camera" && !document.hidden);
+    camSendPreview(camTabActive() && !document.hidden);
     /* 设备重启后靠 WS 重连确认 OTA；平时重连也顺手刷新版本卡片 */
     otaOnWSReconnect();
   };
@@ -2332,7 +2796,39 @@ window.addEventListener("DOMContentLoaded", () => {
   $("auto-apply").onclick = applyAutoCfg;
   $("rc-apply").onclick = applyRcSim;
   $("cam-apply").onclick = applyCamCfg;
+  $("track-apply").onclick = applyTrackCfg;
   $("reset-counts").onclick = () => send({ type: "reset_counts" });
+
+  /* 物体跟随：选图、拖框、上传、三个命令按钮 */
+  $("trk-file").addEventListener("change", trkOnFile);
+  $("trk-full").onclick = trkSelAll;
+  $("trk-upload").onclick = trkUpload;
+  $("trk-start").onclick = () => trkCmd("start");
+  $("trk-stop").onclick = () => trkCmd("stop");
+  $("trk-clear").onclick = trkClearRef;
+  const trkCv = $("trk-canvas");
+  /* 鼠标和触摸各挂一套：pointer 事件在部分老 WebView 上不可靠 */
+  trkCv.addEventListener("mousedown", e => {
+    if (!trkImg || e.button !== 0) return;
+    e.preventDefault();
+    trkDragStart(trkPoint(e));
+  });
+  window.addEventListener("mousemove", e => { if (trkDrag) trkDragMove(trkPoint(e)); });
+  window.addEventListener("mouseup", trkDragEnd);
+  trkCv.addEventListener("touchstart", e => {
+    if (!trkImg) return;
+    e.preventDefault();
+    trkDragStart(trkPoint(e));
+  }, { passive: false });
+  trkCv.addEventListener("touchmove", e => {
+    if (!trkDrag) return;
+    e.preventDefault();
+    trkDragMove(trkPoint(e));
+  }, { passive: false });
+  trkCv.addEventListener("touchend", trkDragEnd);
+  trkCv.addEventListener("touchcancel", trkDragEnd);
+  trkDrawCanvas();
+  trkUpdateButtons();
   ["ov-wheels", "ov-servo", "ov-rc", "ov-sys"].forEach(id => {
     $(id).addEventListener("change", camApplyQuickOverlay);
   });
@@ -2389,11 +2885,11 @@ window.addEventListener("DOMContentLoaded", () => {
 
   $("cam-view").addEventListener("load", camUpdateViewGeometry);
   $("cam-view").addEventListener("error", () => {
-    if (camStatic || activeTab !== "camera" || document.hidden) return;
+    if (camStatic || !camTabActive() || document.hidden) return;
     if (camErrorTimer) return;
     camErrorTimer = setTimeout(() => {
       camErrorTimer = null;
-      if (camStatic || activeTab !== "camera" || document.hidden) return;
+      if (camStatic || !camTabActive() || document.hidden) return;
       if (!lastCam || lastCam.streaming) return;
       /* 启动中和初始化失败都交给 camWatchdog 按自己的节奏处理：这里重设 src
        * 会 abort 掉正在等 init 的流请求，第二个请求只会拿到 503 busy。 */
@@ -2404,18 +2900,21 @@ window.addEventListener("DOMContentLoaded", () => {
 
   document.addEventListener("visibilitychange", () => {
     const visible = !document.hidden;
-    camSendPreview(visible && activeTab === "camera");
+    camSendPreview(visible && camTabActive());
     if (!visible) {
       camPollStop();
       return;
     }
-    if (activeTab === "camera") {
+    if (camTabActive()) {
       camUpdateViewGeometry();
       if (camStatic) camPollStart();
       else camSyncView();
     }
   });
-  window.addEventListener("resize", camUpdateViewGeometry);
+  window.addEventListener("resize", () => {
+    camUpdateViewGeometry();
+    if (activeTab === "tracker") trkDrawCanvas();
+  });
 
   connectWS();
   camUpdateViewGeometry();
