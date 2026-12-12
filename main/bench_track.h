@@ -42,11 +42,14 @@ typedef struct {
     float         vx, vy;
     uint32_t      lost;     /* 连续丢失帧数 */
     uint32_t      drops;    /* 两个原始帧槽都忙而丢掉的帧数（bench_cam 计数） */
+    uint32_t      proc_us;  /* track_process 单帧耗时（微秒） */
+    uint32_t      enc_us;   /* fmt2jpg 软件编码单帧耗时（微秒）；分频没轮到时为 0 */
     float         fps;      /* track 任务实际处理帧率 */
     float         yaw, pitch; /* track_ctl 云台目标角（丢失时由它自己保持） */
     uint16_t      ref_w, ref_h;
     float         distinct;
-    char          err[40];  /* 最近一次错误，空串表示无 */
+    char          err[96];  /* 最近一次错误，空串表示无；留足空间：中文按 UTF-8 占 3 字节，
+                             * 截断在字符中间会让 WebSocket 文本帧非法、浏览器直接断连 */
 } bench_track_status_t;
 
 /* 启动 track 任务。cfg/cfg_mutex 由 main 持有且生命周期贯穿运行期。 */

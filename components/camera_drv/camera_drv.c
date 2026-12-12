@@ -41,6 +41,14 @@ static const char *TAG = "camera_drv";
  * multiplier=180、pre_div=2，VCO 高达 1.8GHz，超出 OV5640 500–1000MHz
  * 规格，实际帧率只有 11fps。下面的参数把 VCO 压回规格内并抬高 PCLK。 */
 #define CAM_OV5640_S3_PLL_FIX 1
+/* RGB565 档不做 PLL 修复，保持 esp_camera_init 写下的上游默认 PLL
+ * （VCO 160MHz / SYSCLK 16MHz / PCLK 8MHz）。实测这套修复参数只对 JPEG 档
+ * 成立：叠加后（VCO 606 / SYSCLK 30 / PCLK 10.11）RGB565 一帧都出不来，
+ * 且 cam_hal 全程无 FB-OVF / FB-SIZE / EV-*-OVF，说明传感器根本没往 DMA
+ * 送数据；跳过叠加后同一块板子立刻正常出帧（实测 8fps）。
+ * 帧率低于 JPEG 档的 15fps 是上游 PLL 的固有上限，要提帧率得另找一组
+ * RGB565 能吃住的参数，不能直接复用 JPEG 档这组。 */
+#define CAM_OV5640_RAW_SKIP_PLL_FIX 1
 /* VGA 40fps 档：hx 的高帧率模式，VCO 810MHz。帧长 25ms 仍跨两个 50Hz
  * 周期，anti-banding 可以保留。先验证 30fps 档稳定后再打开。 */
 #define CAM_OV5640_VGA_HIGH_FPS 0
@@ -298,7 +306,12 @@ esp_err_t camera_drv_init(const camera_drv_cfg_t *cfg)
     s_banding_hts = 0;
     s_banding_dirty = false;
     s_theory_fps = 0;
-    if (CAM_OV5640_S3_PLL_FIX && sensor->id.PID == OV5640_PID &&
+    /* RGB565 档保留 esp_camera_init 写下的上游 PLL，不重写（见宏注释）。 */
+    bool skip_pll_fix = raw_mode && CAM_OV5640_RAW_SKIP_PLL_FIX;
+    if (skip_pll_fix) {
+        ESP_LOGI(TAG, "raw mode: keep upstream PLL (VCO 160MHz / PCLK 8MHz)");
+    }
+    if (CAM_OV5640_S3_PLL_FIX && !skip_pll_fix && sensor->id.PID == OV5640_PID &&
         sensor->xclk_freq_hz == 20000000) {
 #if CAM_OV5640_VGA_HIGH_FPS
         bool high_fps = (cfg->res == CAMERA_DRV_RES_VGA);

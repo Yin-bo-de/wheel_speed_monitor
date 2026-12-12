@@ -1030,6 +1030,8 @@ esp_err_t track_process(track_ctx_t *ctx, const uint8_t *rgb565, uint16_t w, uin
     const float thr_hist = global ? cfg->hist_thr : cfg->hist_thr_track;
     int best = -1;
     float best_q = 0.0f;
+    int near = -1;
+    float near_margin = 0.0f;
     for (int i = 0; i < cands.n; i++) {
         track_cand_t *cand = &cands.c[i];
         verify_cand(ctx, rgb565, cand);
@@ -1040,6 +1042,20 @@ esp_err_t track_process(track_ctx_t *ctx, const uint8_t *rgb565, uint16_t w, uin
         }
         const float q = cand_quality(cand, thr_score, thr_ncc, thr_hist);
         if (q < 0.0f) {
+            /* 记下离门限最近的候选：三项里缺口最大的那项决定它差多远，
+             * 这个值最大的最接近通过。列表是按对比度排的，c[0] 往往是背景
+             * 边缘，拿它调门限等于盲调。 */
+            float m = cand->score - thr_score;
+            if (cand->ncc - thr_ncc < m) {
+                m = cand->ncc - thr_ncc;
+            }
+            if (cand->hist - thr_hist < m) {
+                m = cand->hist - thr_hist;
+            }
+            if (near < 0 || m > near_margin) {
+                near = i;
+                near_margin = m;
+            }
             continue;
         }
         if (best < 0 || q > best_q) {
@@ -1069,11 +1085,11 @@ esp_err_t track_process(track_ctx_t *ctx, const uint8_t *rgb565, uint16_t w, uin
             ctx->lost_frames = 0;
         }
     } else {
-        /* 没命中也把最像的那个候选的分数报出去，上层调门限时看得到差距。 */
-        if (cands.n > 0) {
-            out->score = cands.c[0].score;
-            out->ncc = cands.c[0].ncc;
-            out->hist = cands.c[0].hist;
+        /* 没命中也把离门限最近的候选分数报出去，上层调门限时看得到差距。 */
+        if (near >= 0) {
+            out->score = cands.c[near].score;
+            out->ncc = cands.c[near].ncc;
+            out->hist = cands.c[near].hist;
         }
         if (global) {
             ctx->lock_count = 0;

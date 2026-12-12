@@ -411,7 +411,7 @@ static void test_unpack_rejects_bad_len_and_version(void)
 
     blob[0] = 0;
     TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_VERSION, cfg_params_unpack(blob, sizeof(blob), &cfg));
-    blob[0] = 11; /* 比当前版本（v10）更新 → 认不出来，拒绝 */
+    blob[0] = CFG_PARAMS_BLOB_VERSION + 1; /* 比当前版本更新 → 认不出来，拒绝 */
     TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_VERSION, cfg_params_unpack(blob, sizeof(blob), &cfg));
 
     /* v1 版本号但只有 31 字节：残缺，拒绝 */
@@ -1121,6 +1121,16 @@ static void test_track_bounds(void)
     cfg.track_ncc_thr = 0.96f;
     TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, cfg_params_validate(&cfg, "track_ncc_thr"));
 
+    /* 直方图门限下限比前两个低（0.05），现场要往低压才锁得上 */
+    cfg.track_hist_thr = CFG_TRACK_HIST_THR_MIN;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_validate(&cfg, "track_hist_thr"));
+    cfg.track_hist_thr = CFG_TRACK_HIST_THR_MAX;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_validate(&cfg, "track_hist_thr"));
+    cfg.track_hist_thr = CFG_TRACK_HIST_THR_MIN - 0.01f;
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, cfg_params_validate(&cfg, "track_hist_thr"));
+    cfg.track_hist_thr = CFG_TRACK_HIST_THR_MAX + 0.01f;
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, cfg_params_validate(&cfg, "track_hist_thr"));
+
     cfg.track_stream_div = CFG_TRACK_STREAM_DIV_MIN;
     TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_validate(&cfg, "track_stream_div"));
     cfg.track_stream_div = CFG_TRACK_STREAM_DIV_MAX;
@@ -1144,6 +1154,7 @@ static void test_pack_unpack_v10_roundtrip(void)
     a.track_deadband_px = 12.0f;
     a.track_score_thr = 0.42f;
     a.track_ncc_thr = 0.71f;
+    a.track_hist_thr = 0.23f;
     a.track_stream_div = 5;
     a.servo_auto_neutral_us[1] = 1620;
     a.gear_ratio[2] = 1.5f;
@@ -1161,10 +1172,40 @@ static void test_pack_unpack_v10_roundtrip(void)
     TEST_ASSERT_FLOAT_WITHIN(0.0001f, a.track_deadband_px, b.track_deadband_px);
     TEST_ASSERT_FLOAT_WITHIN(0.0001f, a.track_score_thr, b.track_score_thr);
     TEST_ASSERT_FLOAT_WITHIN(0.0001f, a.track_ncc_thr, b.track_ncc_thr);
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, a.track_hist_thr, b.track_hist_thr);
     TEST_ASSERT_EQUAL_INT(a.track_stream_div, b.track_stream_div);
     /* 旧段跟着一起保真：新段没有挤掉旧段的偏移 */
     TEST_ASSERT_EQUAL_INT(1620, b.servo_auto_neutral_us[1]);
     TEST_ASSERT_FLOAT_WITHIN(0.0001f, 1.5f, b.gear_ratio[2]);
+}
+
+/* 34. v10 blob 迁移：物体跟随旧字段原样解出，直方图门限取默认 */
+static void test_v10_blob_migrates_to_hist_default(void)
+{
+    cfg_params_t v10;
+    cfg_params_default(&v10);
+    v10.auto_src = CFG_AUTO_SRC_TRACK;
+    v10.track_ncc_thr = 0.66f;
+    v10.track_stream_div = 4;
+
+    /* v11 只在 v10 尾部追加字段，前 168 字节布局不变：按 v11 打包后截断到
+     * v10 长度并改回首字节版本号，就是旧固件写下的 v10 字节流。 */
+    uint8_t full[CFG_PARAMS_BLOB_SIZE];
+    TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_pack(&v10, full, sizeof(full)));
+    uint8_t blob[CFG_PARAMS_BLOB_SIZE_V10];
+    memcpy(blob, full, CFG_PARAMS_BLOB_SIZE_V10);
+    blob[0] = CFG_PARAMS_BLOB_VERSION_10;
+
+    cfg_params_t cfg;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_unpack(blob, sizeof(blob), &cfg));
+
+    TEST_ASSERT_EQUAL_INT(CFG_AUTO_SRC_TRACK, cfg.auto_src);
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.66f, cfg.track_ncc_thr);
+    TEST_ASSERT_EQUAL_INT(4, cfg.track_stream_div);
+
+    cfg_params_t def;
+    cfg_params_default(&def);
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, def.track_hist_thr, cfg.track_hist_thr);
 }
 
 /* 34. v9 blob 迁移：旧字段原样解出，物体跟随取默认（云台仍跟 IMU，不改上电行为） */
@@ -1240,5 +1281,6 @@ NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_track_defaults, "test_track_defaults", __LINE__);
     UnityDefaultTestRun(test_track_bounds, "test_track_bounds", __LINE__);
     UnityDefaultTestRun(test_pack_unpack_v10_roundtrip, "test_pack_unpack_v10_roundtrip", __LINE__);
+    UnityDefaultTestRun(test_v10_blob_migrates_to_hist_default, "test_v10_blob_migrates_to_hist_default", __LINE__);
     UnityDefaultTestRun(test_v9_blob_migrates_to_track_defaults, "test_v9_blob_migrates_to_track_defaults", __LINE__);
 )

@@ -290,7 +290,7 @@
     </div>
     <div class="row"><span>score</span><b id="trk-score">—</b><span>ncc</span><b id="trk-ncc">—</b></div>
     <div class="row"><span>fps</span><b id="trk-fps">—</b><span>丢失计数</span><b id="trk-lost">—</b></div>
-    <div class="row"><span>取帧丢帧</span><b id="trk-drops">—</b></div>
+    <div class="row"><span>取帧丢帧</span><b id="trk-drops">—</b><span>检测/编码耗时</span><b id="trk-cost">—</b></div>
     <div class="row"><span>云台 yaw</span><b id="trk-yaw">—</b><span>pitch</span><b id="trk-pitch">—</b></div>
     <div class="row"><span>目标框</span><b id="trk-box">—</b></div>
     <div class="row"><span>目标速度</span><b id="trk-vel">—</b><span>hist</span><b id="trk-hist">—</b></div>
@@ -549,6 +549,7 @@
       <div><label>死区(px，0–40)</label><input id="track-deadband" type="number" min="0" max="40" step="1" value="6"></div>
       <div><label>score 门槛(0.1–0.9)</label><input id="track-score-thr" type="number" min="0.1" max="0.9" step="0.01" value="0.35"></div>
       <div><label>NCC 门槛(0.1–0.95)</label><input id="track-ncc-thr" type="number" min="0.1" max="0.95" step="0.01" value="0.55"></div>
+      <div><label>直方图门槛(0.05–0.95)</label><input id="track-hist-thr" type="number" min="0.05" max="0.95" step="0.01" value="0.4"></div>
       <div><label>跟踪帧率分频(1–8)</label><input id="track-stream-div" type="number" min="1" max="8" step="1" value="2"></div>
     </div>
     <div style="margin-top:8px"><button id="track-apply">应用物体跟随配置</button></div>
@@ -1298,7 +1299,9 @@ function camStatusText(cam) {
   const q = cam.quality || 12;
   const qEff = cam.quality_eff || q;
   const qualityTxt = qEff !== q ? `q${q}→q${qEff}（自动降画质）` : `q${q}`;
-  const spec = `${(cam.res || "qvga").toUpperCase()} · ${fpsTxt} · ${qualityTxt}`;
+  const spec = `${(cam.res || "qvga").toUpperCase()}` +
+    (cam.res_cfg && cam.res_cfg !== cam.res ? "（物体跟随中，自动切到该分辨率）" : "") +
+    ` · ${fpsTxt} · ${qualityTxt}`;
   if (cam.state === "off") return "相机已关闭";
   if (cam.state === "fail") return "相机初始化失败，看串口日志";
   if (cam.state === "init") return "相机启动中…";
@@ -1315,7 +1318,9 @@ function camStatusText(cam) {
 function camEcho(cam) {
   if (!dirty.cam) {
     if (document.activeElement !== $("cam-policy")) $("cam-policy").value = cam.policy || "on_demand";
-    if (document.activeElement !== $("cam-res")) $("cam-res").value = cam.res || "qvga";
+    /* 表单回显用户配置的分辨率：物体跟随期间设备会把生效分辨率盖成 QVGA，
+     * 拿生效值回显会让用户以为自己的设置被改了。 */
+    if (document.activeElement !== $("cam-res")) $("cam-res").value = cam.res_cfg || cam.res || "qvga";
     echoNum($("cam-quality"), cam.quality ?? 12);
     /* 输入框回显用户配置值；fps_cap 是夹到传感器实测上限后的值，
      * 用它回显会让用户改不动设置。 */
@@ -2005,6 +2010,9 @@ function renderTracker(t) {
   $("trk-fps").textContent = fmt(t.fps, 1);
   $("trk-lost").textContent = t.lost ?? 0;
   $("trk-drops").textContent = t.drops ?? 0;
+  /* enc_us 为 0 表示这一帧分频没轮到编码，不是"编码零耗时" */
+  $("trk-cost").textContent = `${fmt((t.proc_us ?? 0) / 1000, 0)} / ` +
+    (t.enc_us ? `${fmt(t.enc_us / 1000, 0)} ms` : "—");
   $("trk-yaw").textContent = fmt(t.yaw, 1) + "°";
   $("trk-pitch").textContent = fmt(t.pitch, 1) + "°";
   $("trk-box").textContent = (t.w > 0 && t.h > 0)
@@ -2029,7 +2037,7 @@ function renderTrackerMissing() {
   $("trk-state").className = "badge idle";
   $("trk-hint").textContent = "设备没有上报 tracker 遥测（固件过旧或未启用该功能）";
   $("trk-ref-note").textContent = "";
-  ["trk-score", "trk-ncc", "trk-fps", "trk-lost", "trk-drops", "trk-yaw", "trk-pitch",
+  ["trk-score", "trk-ncc", "trk-fps", "trk-lost", "trk-drops", "trk-cost", "trk-yaw", "trk-pitch",
    "trk-box", "trk-vel", "trk-hist", "trk-refsize"].forEach(id => { $(id).textContent = "—"; });
   $("trk-err-row").hidden = true;
   trkUpdateButtons();
@@ -2056,6 +2064,7 @@ function trkEchoCfg(f, t) {
   echoNum($("track-deadband"), pick("track_deadband_px") ?? 6);
   echoNum($("track-score-thr"), pick("track_score_thr") ?? 0.35);
   echoNum($("track-ncc-thr"), pick("track_ncc_thr") ?? 0.55);
+  echoNum($("track-hist-thr"), pick("track_hist_thr") ?? 0.4);
   echoNum($("track-stream-div"), pick("track_stream_div") ?? 2);
 }
 
@@ -2070,6 +2079,7 @@ function applyTrackCfg() {
     track_deadband_px: parseFloat($("track-deadband").value),
     track_score_thr: parseFloat($("track-score-thr").value),
     track_ncc_thr: parseFloat($("track-ncc-thr").value),
+    track_hist_thr: parseFloat($("track-hist-thr").value),
     track_stream_div: parseInt($("track-stream-div").value, 10),
   });
   dirty.track = false;

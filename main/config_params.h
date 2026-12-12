@@ -121,6 +121,10 @@ extern "C" {
 #define CFG_TRACK_SCORE_THR_MAX 0.9f
 #define CFG_TRACK_NCC_THR_MIN 0.1f
 #define CFG_TRACK_NCC_THR_MAX 0.95f
+/* 颜色直方图交集门限：手机拍的参考图与实拍画面光照/白平衡不同，交集天然偏低，
+ * 上限给到 0.95、下限给到 0.05 方便往低压。 */
+#define CFG_TRACK_HIST_THR_MIN 0.05f
+#define CFG_TRACK_HIST_THR_MAX 0.95f
 #define CFG_TRACK_STREAM_DIV_MIN 1
 #define CFG_TRACK_STREAM_DIV_MAX 8
 
@@ -142,10 +146,15 @@ extern "C" {
  *               + servo_auto_neutral_us(u16×2)
  *   v10 段 136..167：auto_src(1B) + track_stream_div(1B) + 保留(2B)
  *               + track_fov_deg/kp/kd/max_rate/deadband_px/score_thr/ncc_thr(float×7)
+ *   v11 段 168..171：track_hist_thr(float)。直方图交集门限原先只在 tracker 组件
+ *               内部取默认 0.60，手机参考图与实拍光照不同，实际很难达到，
+ *               检测永远锁不上；提到配置里才能按现场调。
  * v2 段（32..71）与 v3 段是同义不同形：v2 用共享的 min/center/max + invert
  * 位图描述脉宽，v3 换成每通道两档，因此长 4 字节、其余字段偏移整体后移。 */
-#define CFG_PARAMS_BLOB_VERSION 10
-#define CFG_PARAMS_BLOB_SIZE 168
+#define CFG_PARAMS_BLOB_VERSION 11
+#define CFG_PARAMS_BLOB_SIZE 172
+#define CFG_PARAMS_BLOB_VERSION_10 10
+#define CFG_PARAMS_BLOB_SIZE_V10 168
 #define CFG_PARAMS_BLOB_VERSION_9 9
 #define CFG_PARAMS_BLOB_SIZE_V9 136
 #define CFG_PARAMS_BLOB_VERSION_8 8
@@ -238,6 +247,7 @@ typedef struct {
     float track_deadband_px; /* 像素死区 0..40 */
     float track_score_thr;   /* 搜索态反投影均值门限 0.1..0.9 */
     float track_ncc_thr;     /* 搜索态模板 ZNCC 门限 0.1..0.95 */
+    float track_hist_thr;    /* 搜索态颜色直方图交集门限 0.05..0.95 */
     uint8_t track_stream_div; /* 每几帧编码发布一次带框预览 1..8 */
 } cfg_params_t;
 

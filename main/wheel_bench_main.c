@@ -689,23 +689,27 @@ static esp_err_t track_collector_render(void *ctx, char *buf, size_t len, size_t
                     "\"cx\":%.1f,\"cy\":%.1f,\"w\":%.1f,\"h\":%.1f,"
                     "\"score\":%.2f,\"ncc\":%.2f,\"hist\":%.2f,"
                     "\"vx\":%.1f,\"vy\":%.1f,\"fps\":%.1f,\"lost\":%lu,\"drops\":%lu,"
+                    "\"proc_us\":%lu,\"enc_us\":%lu,"
                     "\"yaw\":%.1f,\"pitch\":%.1f,\"ref_w\":%u,\"ref_h\":%u,"
                     "\"distinct\":%.2f,\"err\":\"%s\","
                     "\"cfg\":{\"auto_src\":%u,\"track_fov_deg\":%.1f,\"track_kp\":%.2f,"
                     "\"track_kd\":%.2f,\"track_max_rate\":%.1f,\"track_deadband_px\":%.1f,"
-                    "\"track_score_thr\":%.2f,\"track_ncc_thr\":%.2f,\"track_stream_div\":%u}}",
+                    "\"track_score_thr\":%.2f,\"track_ncc_thr\":%.2f,\"track_hist_thr\":%.2f,"
+                    "\"track_stream_div\":%u}}",
                     st.enabled ? "true" : "false", st.has_ref ? "true" : "false",
                     track_state_str(st.state),
                     (double)st.cx, (double)st.cy, (double)st.w, (double)st.h,
                     (double)st.score, (double)st.ncc, (double)st.hist,
                     (double)st.vx, (double)st.vy, (double)st.fps,
                     (unsigned long)st.lost, (unsigned long)st.drops,
+                    (unsigned long)st.proc_us, (unsigned long)st.enc_us,
                     (double)st.yaw, (double)st.pitch,
                     (unsigned)st.ref_w, (unsigned)st.ref_h, (double)st.distinct, st.err,
                     (unsigned)s_cfg.auto_src, (double)s_cfg.track_fov_deg,
                     (double)s_cfg.track_kp, (double)s_cfg.track_kd,
                     (double)s_cfg.track_max_rate, (double)s_cfg.track_deadband_px,
                     (double)s_cfg.track_score_thr, (double)s_cfg.track_ncc_thr,
+                    (double)s_cfg.track_hist_thr,
                     (unsigned)s_cfg.track_stream_div);
 
 #undef RENDER_SNPRINTF

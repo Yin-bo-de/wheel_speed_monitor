@@ -464,6 +464,7 @@ static esp_err_t handle_set_cfg(const char *payload)
     TRY_F32("track_deadband_px", track_deadband_px);
     TRY_F32("track_score_thr", track_score_thr);
     TRY_F32("track_ncc_thr", track_ncc_thr);
+    TRY_F32("track_hist_thr", track_hist_thr);
     TRY_U8("track_stream_div", track_stream_div);
 
 #undef TRY_U32

@@ -2,8 +2,8 @@
  * bench_track 实现：物体跟随任务 + 参考图存储。见头文件注释。
  *
  * 任务循环（track_task，Core0/优先级 4）：
- *   1. 读配置与参考图状态 → 决定要不要让相机进追踪档（仅 QVGA）；档位被别处
- *      关掉就重新置位。
+ *   1. 读配置与参考图状态 → 决定要不要让相机进追踪档；档位被别处关掉就重新置位。
+ *      （追踪档的分辨率由 bench_cam 强制成 QVGA，退出后自动还原。）
  *   2. 取云台接管（跟随来源切到物体跟随时，track_ctl 从当前舵机角度起算）。
  *   3. 落参考图交接（ctx 随帧尺寸创建，参考图可能先于 ctx 到）。
  *   4. acquire 一帧 RGB565 → track_process → 每 track_stream_div 帧画框并编码发布
@@ -16,6 +16,7 @@
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "img_converters.h"
@@ -41,6 +42,7 @@ static const char *TAG = "benchtrack";
  * 用户只调搜索态门限时，两者仍保持同一松紧关系。 */
 #define TRACK_SCORE_THR_TRACK_RATIO (0.20f / 0.30f)
 #define TRACK_NCC_THR_TRACK_RATIO (0.40f / 0.55f)
+#define TRACK_HIST_THR_TRACK_RATIO (0.45f / 0.60f)
 
 /* ---- 跨任务共享状态（全部在 s_mux 临界区内读写） ---- */
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -78,9 +80,8 @@ static uint32_t now_ms(void)
 typedef struct {
     uint8_t auto_src;
     uint8_t stream_div;
-    uint8_t cam_res;
     uint32_t cam_quality;
-    float fov, kp, kd, max_rate, deadband, score_thr, ncc_thr;
+    float fov, kp, kd, max_rate, deadband, score_thr, ncc_thr, hist_thr;
 } track_cfg_snap_t;
 
 static void cfg_snapshot(track_cfg_snap_t *out)
@@ -93,7 +94,6 @@ static void cfg_snapshot(track_cfg_snap_t *out)
     }
     out->auto_src = s_cfg->auto_src;
     out->stream_div = s_cfg->track_stream_div;
-    out->cam_res = (uint8_t)s_cfg->cam_res;
     out->cam_quality = s_cfg->cam_quality;
     out->fov = s_cfg->track_fov_deg;
     out->kp = s_cfg->track_kp;
@@ -102,6 +102,7 @@ static void cfg_snapshot(track_cfg_snap_t *out)
     out->deadband = s_cfg->track_deadband_px;
     out->score_thr = s_cfg->track_score_thr;
     out->ncc_thr = s_cfg->track_ncc_thr;
+    out->hist_thr = s_cfg->track_hist_thr;
     xSemaphoreGive(s_cfg_mutex);
 }
 
@@ -112,6 +113,8 @@ static void detect_cfg_build(const track_cfg_snap_t *c, track_cfg_t *out)
     out->score_thr_track = c->score_thr * TRACK_SCORE_THR_TRACK_RATIO;
     out->ncc_thr = c->ncc_thr;
     out->ncc_thr_track = c->ncc_thr * TRACK_NCC_THR_TRACK_RATIO;
+    out->hist_thr = c->hist_thr;
+    out->hist_thr_track = c->hist_thr * TRACK_HIST_THR_TRACK_RATIO;
 }
 
 static void ctl_cfg_build(const track_cfg_snap_t *c, track_ctl_cfg_t *out)
@@ -130,7 +133,10 @@ static void ctl_cfg_build(const track_cfg_snap_t *c, track_ctl_cfg_t *out)
 }
 
 /* 相机 quality 4..63（值小画质高）→ jpge 1..100（值大画质高）。与 bench_cam 的
- * soft_jpg_quality 同一换算，追踪档的预览与 JPEG 档画质一致。 */
+ * soft_jpg_quality 同一换算，但封顶 85：软件编码的预览帧没必要近无损，q=6 换算
+ * 出来是 97，实测 320×240 要 40KB、编码耗时也高，既拖慢发送又白占带宽。 */
+#define TRACK_JPG_QUALITY_MAX 85
+
 static uint8_t jpg_quality(uint32_t user_q)
 {
     if (user_q < CFG_CAM_QUALITY_MIN) {
@@ -141,6 +147,9 @@ static uint8_t jpg_quality(uint32_t user_q)
     }
     uint32_t q = 100u - ((user_q - CFG_CAM_QUALITY_MIN) * 99u) /
                           (CFG_CAM_QUALITY_MAX - CFG_CAM_QUALITY_MIN);
+    if (q > TRACK_JPG_QUALITY_MAX) {
+        q = TRACK_JPG_QUALITY_MAX;
+    }
     return (uint8_t)q;
 }
 
@@ -157,11 +166,29 @@ static void status_set_err(const char *msg)
 {
     portENTER_CRITICAL(&s_mux);
     snprintf(s_status.err, sizeof(s_status.err), "%s", msg != NULL ? msg : "");
+    /* snprintf 按字节截断，落在多字节字符中间就是非法 UTF-8。tracker 块的 err
+     * 字段进的是 WebSocket 文本帧，浏览器遇到非法 UTF-8 会直接掐断连接（表现
+     * 为控制台反复断开重连），所以回退到最后一个完整字符的边界。 */
+    size_t n = strlen(s_status.err);
+    size_t lead = n;
+    while (lead > 0 && ((unsigned char)s_status.err[lead - 1] & 0xC0u) == 0x80u) {
+        lead--; /* 跳过续字节，停在最后一个字符的首字节上 */
+    }
+    if (lead == 0) {
+        s_status.err[0] = '\0'; /* 全是续字节：整体不合法，宁可留空 */
+    } else {
+        unsigned char c = (unsigned char)s_status.err[lead - 1];
+        size_t need = (c & 0xE0u) == 0xC0u ? 2u : (c & 0xF0u) == 0xE0u ? 3u :
+                      (c & 0xF8u) == 0xF0u ? 4u : 1u;
+        if (n - (lead - 1) < need) {
+            s_status.err[lead - 1] = '\0'; /* 尾部字符不完整，砍掉 */
+        }
+    }
     portEXIT_CRITICAL(&s_mux);
 }
 
 static void status_set_frame(const track_result_t *res, const track_ctl_out_t *out, float fps,
-                             uint32_t drops)
+                             uint32_t drops, uint32_t proc_us, uint32_t enc_us)
 {
     portENTER_CRITICAL(&s_mux);
     s_status.state = res->state;
@@ -177,6 +204,8 @@ static void status_set_frame(const track_result_t *res, const track_ctl_out_t *o
     s_status.lost = res->lost_frames;
     s_status.fps = fps;
     s_status.drops = drops;
+    s_status.proc_us = proc_us;
+    s_status.enc_us = enc_us;
     /* 接管还没落到 ctl 上时，这一帧的输出还是旧积分起点，别把采样任务刚写进
      * 快照的接管角覆盖掉（否则云台会闪回中立位一拍）。 */
     if (!s_take_pending) {
@@ -487,16 +516,10 @@ static void track_task(void *arg)
         portEXIT_CRITICAL(&s_mux);
 
         /* 只有"选了物体跟随 + 已上传参考图"才把相机拉进追踪档；其余时间保持
-         * JPEG 档，预览帧率不受影响。档位被别处关掉时这里重新置位。 */
+         * JPEG 档，预览帧率不受影响。档位被别处关掉时这里重新置位。
+         * 追踪档的分辨率由 bench_cam 强制成 QVGA（配置不改，退出追踪自动还原），
+         * 这里不用再判断相机分辨率。 */
         bool want = (cs.auto_src == CFG_AUTO_SRC_TRACK) && has_ref;
-        /* 追踪只在 QVGA 下成立：框尺寸门限（16..160px）与 24×24 模板都按 QVGA
-         * 标定，换到 VGA/SVGA 后同一物体的框会翻倍、落在门限之外，而且单帧耗时
-         * 与 ctx 内存同比例放大，帧率撑不住。不偷偷改用户的相机分辨率，直接拒绝
-         * 并把原因写进状态，页面上看得见。 */
-        if (want && cs.cam_res != CFG_CAM_RES_QVGA) {
-            want = false;
-            status_set_err("追踪仅支持 QVGA，请先把相机分辨率改为 QVGA");
-        }
         if (want != bench_cam_track_mode()) {
             bench_cam_set_track_mode(want);
         }
@@ -543,14 +566,17 @@ static void track_task(void *arg)
         uint32_t now = now_ms();
         track_result_t res;
         memset(&res, 0, sizeof(res));
+        int64_t t_proc = esp_timer_get_time();
         if (track_process(ctx, raw.data, raw.w, raw.h, raw.seq, now, &res) != ESP_OK) {
             status_set_err("跟踪处理失败");
         } else {
             status_set_err("");
         }
+        uint32_t proc_us = (uint32_t)(esp_timer_get_time() - t_proc);
 
         /* 每 div 帧才编码一次带框预览：编码比检测贵，分频由配置给。
          * 槽在 release 前由本任务独占，可以原地画框再编码。 */
+        uint32_t enc_us = 0;
         uint32_t div = cs.stream_div != 0 ? cs.stream_div : 1;
         if ((div_n++ % div) == 0) {
             uint8_t *px = (uint8_t *)raw.data;
@@ -559,9 +585,11 @@ static void track_task(void *arg)
             }
             uint8_t *jpg = NULL;
             size_t jpg_len = 0;
-            if (fmt2jpg(px, (size_t)raw.w * (size_t)raw.h * 2u, raw.w, raw.h,
-                        PIXFORMAT_RGB565, jpg_quality(cs.cam_quality), &jpg, &jpg_len) &&
-                jpg != NULL && jpg_len > 0) {
+            int64_t t_enc = esp_timer_get_time();
+            bool ok = fmt2jpg(px, (size_t)raw.w * (size_t)raw.h * 2u, raw.w, raw.h,
+                              PIXFORMAT_RGB565, jpg_quality(cs.cam_quality), &jpg, &jpg_len);
+            enc_us = (uint32_t)(esp_timer_get_time() - t_enc);
+            if (ok && jpg != NULL && jpg_len > 0) {
                 (void)bench_cam_publish_jpeg(jpg, jpg_len, raw.w, raw.h, raw.seq);
                 free(jpg);
             } else {
@@ -585,7 +613,7 @@ static void track_task(void *arg)
         }
         /* 丢帧计数由 bench_cam 持有，这里只读出来随状态一起出去（渲染侧不直接
          * 碰相机模块；追踪档丢帧时页面和遥测都能看到）。 */
-        status_set_frame(&res, &out, fps, bench_cam_raw_drops());
+        status_set_frame(&res, &out, fps, bench_cam_raw_drops(), proc_us, enc_us);
     }
 }
 

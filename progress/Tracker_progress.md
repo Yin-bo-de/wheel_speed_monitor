@@ -2,7 +2,7 @@
 
 - 需求来源：`Prompts/Tracker.md`
 - 整理时间：2026-12-12
-- 一句话结论：**代码主体已按端侧经典 CV 方案写完（算法组件 + 相机追踪档 + 任务 + 接口 + 前端 + 配置），固件已用最新代码整体编译通过（v1.7.1，零警告），宿主机单测 17/17 全绿；真机零验证。**
+- 一句话结论：**代码主体已按端侧经典 CV 方案写完，固件编译通过（v1.9.0，零警告），宿主机单测 17/17 全绿；真机已验证到「参考图上传成功、RGB565 稳定出帧、颜色正确」，绿框尚未出现（直方图门限刚接进配置，待调）。**
 
 ---
 
@@ -47,8 +47,8 @@
 ### 3. 跟随任务 `main/bench_track.c/.h`（新增，566 行）
 
 - `track_task`（Core0 / 优先级 4 / 栈 8192）：读配置 → 落参考图交接 → 仅在「选了物体跟随 + 已上传参考图」时才把相机拉进追踪档（否则保持 JPEG 档，预览帧率不变）→ acquire 原始帧 → `track_process` → 每 `track_stream_div` 帧画绿框并 `fmt2jpg` 发布 → `track_ctl_update` → release。
-- 参考图交接：httpd 写、`track_task` 落到 ctx（ctx 随帧尺寸创建，可能晚于上传，所以是"交接"而非同步落地）；像素副本与 JPEG 缩略图放 PSRAM。
-- 状态快照（`bench_track_status_t`）用短临界区保护，供遥测渲染与舵机仲裁读取。
+- 参考图交接：httpd 写、`track_task` 落到 ctx（ctx 随帧尺寸创建，可能晚于上传，所以是"交接"而非同步落地）；JPEG 缩略图放 PSRAM。
+- 状态快照（`bench_track_status_t`）用短临界区保护，供遥测渲染与舵机仲裁读取；含 `proc_us` / `enc_us` 耗时（定位 track 任务瓶颈用）。
 
 ### 4. 接口 `main/bench_http_server.c`
 
@@ -64,8 +64,9 @@
 
 ### 6. 配置 `main/config_params.*`
 
-- NVS blob 升 **v10（168B）**，追加 `auto_src` + `track_stream_div` + 7 个 float；v9（136B）仍可解、缺失字段取默认（`auto_src=IMU`，**升级后云台行为不变**）。
-- 默认值：`auto_src=IMU`、`fov 65°`、`kp 2.0`、`kd 0.1`、`max_rate 60°/s`、`deadband 6px`、`score_thr 0.35`、`ncc_thr 0.55`、`stream_div 2`；各字段取值范围宏与前端表单 min/max 一一对应。
+- NVS blob 升 **v11（172B）**：v10（168B）追加 `auto_src` + `track_stream_div` + 7 个 float；v11 再追加 `track_hist_thr`。v9/v10 仍可解、缺失字段取默认（`auto_src=IMU`，**升级后云台行为不变**）。
+- 默认值：`auto_src=IMU`、`fov 65°`、`kp 2.0`、`kd 0.1`、`max_rate 60°/s`、`deadband 6px`、`score_thr 0.35`、`ncc_thr 0.55`、`hist_thr 0.40`、`stream_div 2`；各字段取值范围宏与前端表单 min/max 一一对应。
+- **`hist_thr` 为什么必须接出来**：原先写死在 tracker 组件里（搜索态 0.60），而 `cand_quality` 要求 score/ncc/hist **三项全过**才给质量分。手机拍的参考图与实拍画面光照/白平衡不是同一套，直方图交集天然偏低——真机实测 hist 只有 0.2，离 0.60 差三倍，检测永远锁不上。用户能调 score/ncc 却碰不到这道闸，排查时完全摸不到方向。
 
 ### 7. 前端 `main/www/index.html`
 
@@ -76,7 +77,7 @@
 
 ### 8. 其他
 
-- `main/CMakeLists.txt` 接入 `bench_track.c` 与 `tracker` 组件；`wheel_config.h` 新增 `WHEEL_TRACK_CORE/PRIO/STACK`；`CMakeLists.txt` 版本 1.6.0 → 1.7.0（本轮 P1 收尾 → **1.7.1**）。
+- `main/CMakeLists.txt` 接入 `bench_track.c` 与 `tracker` 组件；`wheel_config.h` 新增 `WHEEL_TRACK_CORE/PRIO/STACK`；`CMakeLists.txt` 版本 1.6.0 → 1.7.0 → **1.9.0**（1.7.x P1 收尾，1.8.x 真机排查与发布缓冲修复，1.9.0 直方图门限接配置 + 耗时遥测）。
 - `tests/native/CMakeLists.txt` 新增 `track_ref` / `track_detect` / `track_ctl` 三个测试程序（tracker 源文件带 `-O2`）。
 
 ---
@@ -85,15 +86,52 @@
 
 | 项 | 状态 | 证据 |
 |---|---|---|
-| 原生单测 | **17/17 通过** | `ctest` 全绿；上一轮红的 `test_v9_blob_migrates_to_track_defaults` 已修（见下） |
+| 原生单测 | **17/17 通过** | `ctest` 全绿 |
 | tracker 三套单测 | 全绿 | `track_ref` / `track_detect` / `track_ctl` 均 Passed；含状态机、定位精度、0.7×/1.4× 尺度、干扰物、LOST 宽限、参数校验、单帧耗时预算（宿主机 320×240 ≤3ms，作为 S3 ≤30ms 的代理指标） |
-| 固件整体编译 | **已通过** | `idf.py build` exit=0、无 error/warning；`bench_track.c` / 新 HTTP 端点 / tracker 遥测块 / 新前端都进了编译器；`project_description.json` 为 1.7.1；bin 0x115420 B（分区余 73%） |
-| 真机联调 | **完全未做** | 上传参考图、绿框、云台闭环、RGB565 字节序、舵机方向与中立位、实际帧率、PSRAM 余量均未实测（本轮用户明确先不烧录） |
+| 固件整体编译 | **已通过** | `idf.py build` exit=0、无 error/warning；`project_description.json` 为 1.9.0 |
+| 真机：参考图上传 | **已验证** | 串口 `benchtrack: 参考图 96x55 distinct=0.34 thumb=2175 B` |
+| 真机：RGB565 出帧 | **已验证** | `camera on: qvga, RGB565 track` → `track ctx 320x240 (83752 B PSRAM)` → `grab fps=7.9` 持续 |
+| 真机：颜色/字节序 | **已验证** | 控制台预览颜色正常，红蓝未互换 |
+| 真机：绿框 | **未出现** | hist 门限卡死（见下），已接进配置待调 |
+| 真机：云台闭环 | 未做 | yaw/pitch 符号、`servo_auto_invert`、中立位脉宽均未实测 |
+| 真机：性能 | **有数据，未优化** | 追踪档 8fps（JPEG 档 15fps）；`send=1.4fps` 远低于 `grab=7.9fps`，track 任务是瓶颈；芯片发热明显 |
 | 手机浏览器实测 | 未做 | 拖框/上传/缩放/回显未在真机浏览器验证 |
 
-### 上一轮红测试的修法
+### 真机踩到的三个坑（都已定位并修掉）
 
-`test_v9_blob_migrates_to_track_defaults` 原先往 136 字节缓冲里调 `cfg_params_pack`，而 v10 的 pack 要求 `len >= 168`，直接返回 `ESP_ERR_INVALID_ARG`。v10 只在 v9 尾部追加字段、前 136 字节布局不变，所以改成**按 v10 打包到 168B → 截断到 136B → 改回首字节 9** 来构造旧 blob；没有放宽 pack 的长度守卫（放宽会让 v10 段越界写）。
+**① RGB565 档一帧不出 —— PLL 修复参数只对 JPEG 档成立**
+
+现象：`camera on: qvga, RGB565 track` 之后连续三次 `cam_hal: Failed to get frame: timeout` → `frame grab failed 3 times` → 相机进 fail 状态 → 重 init 再超时。
+
+关键判据：全程**没有** `FB-OVF` / `FB-SIZE` / `EV-*-OVF` 任何报错。这三类是 `ESP_CAMERA_ETS_PRINTF` 直写 UART、不会被日志级别吞掉的，说明 `frame_buffer_queue` 从未被喂过帧——不是缓冲吞吐问题，是传感器压根没往 DMA 送数据。DMA 几何本身是自洽的（`node_size 3840 = 6 行×640B`、`half_buffer 15360 = 24 行`、`total_cnt 10 = 153600/15360`）。
+
+根因：`camera_drv` 的 PLL 修复（VCO 606 / SYSCLK 30 / PCLK 10.11）是在 `esp_camera_init` 写完上游 PLL 之后**叠加**上去的，这套参数只在 JPEG 档验证过。RGB565 档跳过叠加、保持上游 PLL（VCO 160 / SYSCLK 16 / PCLK 8）后立刻正常出帧。
+
+→ 修法：`CAM_OV5640_RAW_SKIP_PLL_FIX` 从诊断开关转正，RGB565 档固定不叠加。代价是帧率受上游 PLL 限制（实测 8fps）。要提帧率得另找一组 RGB565 能吃住的参数，不能复用 JPEG 档这组。
+
+**② 带框预览整帧被丢 —— 发布缓冲按传感器 JPEG 的余量分配**
+
+现象：`track frame 38874 B exceeds publish buffer 32768 B, dropped`，`camstream: stream end: frames=0 bytes=0`。
+
+根因：发布缓冲按 `camera_drv_max_jpeg(res)` 分配（QVGA 32KB），那是给**传感器直出 JPEG** 留的余量。追踪档的 JPEG 是 track 任务用 `fmt2jpg` 从 RGB565 **软件编码**的，体积分布完全不同。
+
+→ 修法：`pub_cap_for(res, track)` —— 追踪档按原始帧大小（w×h×2）给足，快照缓冲同样处理。软件编码的上界就是原始帧本身。
+
+**③ 控制台 WebSocket 反复断开重连 —— 非法 UTF-8 文本帧**
+
+现象：连接建立 → 收到 `log_clock` / `cam_preview` → 约 170ms 后 `WS client disconnected fd=51` → 1 秒后重连，周期约 1.2s。
+
+根因：追踪档拒绝提示语是 58 字节中文，而状态 `err` 字段只有 40 字节，`snprintf` 按字节截断在字符中间，留下孤立引导字节。WebSocket 文本帧含非法 UTF-8 时浏览器按 RFC 6455 直接掐断连接。
+
+→ 修法：`err` 扩到 96 字节，并在 `status_set_err` 里回退到最后一个完整字符边界（宿主机 20 组「消息×容量」组合验证全部合法）。
+
+### 绿框为什么还没出现
+
+`cand_quality` 要求三项全过，真机实测 score=0.2 / ncc=0.4 / hist=0.2，hist 离写死的 0.60 差三倍。已把 `hist_thr` 接进配置（默认降到 0.40）。
+
+另外发现**未命中时上报的候选是错的**：原来报 `cands.c[0]`，而候选表按**对比度**排序，c[0] 多半是背景边缘——用户看到的那组数很可能根本不是目标本身，照着它调门限是盲调。已改为报「离门限最近」的候选（三项里缺口最大的那项决定差距，取该值最大者）。
+
+**性能问题与门限强相关**：`track_process` 里每个过了 score 线的候选都要走 `refine_local`（几十次模板匹配）。把 score 从默认 0.35 降到 0.1 后过线候选暴增，CPU 多烧好几倍——这是发热和卡顿的直接来源。同时检测锁不上就永远停在 SEARCH（全图多尺度扫描，最贵的模式），锁进 TRACK 后只做局部搜索，便宜得多。**修好检测本身就是修性能。**
 
 ---
 
@@ -101,25 +139,29 @@
 
 ### P0 — 收尾必做
 
-1. ~~**修红测试**~~ ✅ 已修（见三）。
-2. ~~**全量编译固件**~~ ✅ 已通过，版本 1.7.1。
-3. **真机联调三件事**：① 手机上传参考图 → 设备缩略图回显；② 画面出现绿框且位置正确（重点验 RGB565 大小端、`fmt2jpg` 红蓝是否互换、`set_vflip` 方向）；③ 云台把物体带到画面中心（重点验 yaw/pitch 符号、`servo_auto_invert`、中立位脉宽、`WHEEL_SERVO_AUTO_MAX_DEG`）。
-4. **实测性能与内存**：追踪档实际帧率、PSRAM 余量（QVGA 两槽各 153.6KB + 快照 32KB + ctx 约 84KB）。
+1. ~~**修红测试**~~ ✅ 已修。
+2. ~~**全量编译固件**~~ ✅ 已通过，版本 1.9.0。
+3. **真机联调三件事**：
+   - ~~① 手机上传参考图 → 设备缩略图回显~~ ✅ 已验证（`参考图 96x55 distinct=0.34`）
+   - ② 画面出现绿框且位置正确 —— **当前卡点**。字节序/颜色已验证正常，hist 门限刚接进配置，烧 v1.9.0 后调门限验证；再验 `set_vflip` 方向
+   - ③ 云台把物体带到画面中心（重点验 yaw/pitch 符号、`servo_auto_invert`、中立位脉宽、`WHEEL_SERVO_AUTO_MAX_DEG`）
+4. **实测性能与内存**：追踪档 8fps（上游 PLL 上限）、PSRAM 余量未测。track 任务是瓶颈（`grab 7.9fps` vs `send 1.4fps`），已加 `proc_us`/`enc_us` 遥测定位耗时分布。
 
-### P1 — 设计层面（本轮已处理 5/6/8/9/10，剩 7）
+### P1 — 设计层面（已处理 5/6/7 部分/8/9/10）
 
-5. ~~**控制限幅与舵机量程不一致**~~ ✅ `ctl_cfg_build()` 把 `max_angle_deg` 钉成 `WHEEL_SERVO_AUTO_MAX_DEG`（30°）。目标角本身就是积分器状态、每拍都被夹在限幅内，不存在"藏在限幅后面的积分"需要额外泄放；限幅对齐执行器量程后，"顶在到不了的角度"的问题消失。
+5. ~~**控制限幅与舵机量程不一致**~~ ✅ `ctl_cfg_build()` 把 `max_angle_deg` 钉成 `WHEEL_SERVO_AUTO_MAX_DEG`（30°）。目标角本身就是积分器状态、每拍都被夹在限幅内，不存在"藏在限幅后面的积分"需要额外泄放。
 6. ~~**切换跟随来源时云台跳变**~~ ✅ 新增 `bench_track_ctl_takeover()`：采样任务在 `auto_src` 切到 TRACK 的那一拍，用上一拍输出脉宽反算当前舵机角（`servo_auto_angle_from_us`，含 invert 镜像）交给 track 任务；`track_ctl_reset` 由 track 任务在下一轮循环开头落地，落地前状态快照不回写旧输出（避免闪回中立位一拍）。上电第一拍（快照还是全 0）用 `s_auto_src_prev = 0xFF` 排除。
-7. **一批参数没接到配置/页面**（未处理）：`track_ctl` 的 `min_score`；`track_detect` 的 `hist_thr`、`min_box_px`、`max_box_px`、`lock_frames`、`lost_grace`、`local_ratio`、`alpha`、`beta`；`hold_ms` 在 `track_ctl.h` 里仍标注为"保留字段"未实现。`max_angle_deg` 已改为从舵机量程推导，不再需要配置项。
+7. **一批参数没接到配置/页面**（部分处理）：~~`hist_thr`~~ ✅ 已接（blob v11）；`track_ctl` 的 `min_score`；`track_detect` 的 `min_box_px`、`max_box_px`、`lock_frames`、`lost_grace`、`local_ratio`、`alpha`、`beta`；`hold_ms` 在 `track_ctl.h` 里仍标注为"保留字段"未实现。`max_angle_deg` 已改为从舵机量程推导，不再需要配置项。
 8. ~~**`bench_cam_raw_drops()` 没有出口**~~ ✅ track 任务每帧把计数读进状态快照，tracker 遥测块新增 `drops`，页面「物体跟随」新增「取帧丢帧」。
 9. ~~**`s_ref_px` 像素副本只写不读**~~ ✅ 已删（省最多 18KB PSRAM），`bench_track_ref_commit` 只留缩略图。
-10. ~~**追踪档分辨率跟随相机配置**~~ ✅ 只在 QVGA 下进追踪档；VGA/SVGA 时保持 JPEG 档并把原因写进状态（"追踪仅支持 QVGA，请先把相机分辨率改为 QVGA"），不偷偷改用户的相机分辨率。依据：框尺寸门限（16..160px）与 24×24 模板按 QVGA 标定，更高分辨率下同一物体的框翻倍落到门限外，且单帧耗时与 ctx 内存同比例放大。
+10. ~~**追踪档分辨率跟随相机配置**~~ ✅ 开启物体跟随时 `bench_cam` 把**生效**分辨率强制成 QVGA 并重 init，配置里的 `cam_res` 不动，停止跟随后自动还原。遥测 `sys.cam` 同时报 `res`（生效）与 `res_cfg`（配置），设置表单回显配置值，状态行标出"物体跟随中，自动切到该分辨率"。
 
 ### P2 — 文档与增强
 
 11. `README.md` 未提物体跟随；`docs/` 下没有 tracker 专项设计文档（只有 `CAMERA_DESIGN.md` 4.5.2 补了相机侧）。
 12. 鲁棒性未验证：遮挡、相似干扰物、光照变化、多目标；参考图目前只支持单张。
 13. 上一次会话记录中"需要用户确认的三个关键决策点"没有在仓库里留痕，建议补进设计文档，避免后续接手时丢失上下文。
+14. **追踪档帧率优化**：8fps 受上游 PLL 限制。要提帧率得找一组 RGB565 能吃住的 PLL 参数（不能复用 JPEG 档那组），或减少 `search_global` 的尺度数 / 加大扫描步长。
 
 ---
 
@@ -127,12 +169,19 @@
 
 | 需求 | 状态 | 说明 |
 |---|---|---|
-| 1. 手机浏览器上传指定物体特征图 | 代码完成，未实测 | 选图→拖框→裁剪→缩放→RGB565→`POST /api/track/ref`；设备存 LUT+模板与缩略图；判别力不足会拒绝 |
-| 2. 浏览器看追踪信息 + 视频绿框 | 代码完成，未实测 | tracker 遥测块 + 设备端画绿框后软件编码发布；与图传页共用同一条 MJPEG 流 |
+| 1. 手机浏览器上传指定物体特征图 | **已实测通过** | 选图→拖框→裁剪→缩放→RGB565→`POST /api/track/ref`；真机 `distinct=0.34` 接收成功，缩略图回显正常 |
+| 2. 浏览器看追踪信息 + 视频绿框 | **部分实测** | tracker 遥测块正常；RGB565 出帧正常、颜色正确；**绿框未出现**（hist 门限卡住，已接进配置待调） |
 | 3. 自动调云台让物体居中 | 代码完成，未实测 | `track_ctl` 出目标角 → `servo_auto_step` 按 `auto_src=TRACK` 喂两路自控舵机；限幅已对齐舵机量程、切换来源已从当前角度接管 |
 
 ---
 
 ## 六、建议的下一步
 
-上真机做 P0 的 3、4（烧录 v1.7.1）：先看启动日志里 `track` 任务与两个新端点是否正常，再按"上传参考图 → 绿框位置 → 云台居中"的顺序逐项验；P1 第 7 条（高级参数接配置）看真机手感再决定要不要做，P2 放到功能跑通之后。
+烧 v1.9.0 后：
+
+1. **先把 score / NCC 调回默认 0.35 / 0.55**。之前设成 0.1 是反效果——每个过线的候选都要走 `refine_local`（几十次模板匹配），门限越低过线候选越多，CPU 多烧好几倍，这正是发热和卡顿的直接来源。
+2. **调直方图门槛**（默认 0.40，可往低压到 0.05），看绿框是否出现。绿框出来后 hist 可再往上调一点找回误锁。
+3. **看「检测/编码耗时」**定位瓶颈：检测几十毫秒属正常（锁进 TRACK 后只做局部搜索会明显下降）；上百毫秒说明全图搜索太贵，要减尺度或加步长；编码占大头就继续压质量或调大「跟踪帧率分频」。
+4. 绿框稳定后再验云台闭环（yaw/pitch 符号、`servo_auto_invert`、中立位脉宽）。
+
+P1 第 7 条剩余参数（`min_box_px` / `lock_frames` / `lost_grace` 等）等手感出来再决定要不要接；P2 放到功能跑通之后。

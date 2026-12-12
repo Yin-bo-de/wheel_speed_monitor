@@ -64,6 +64,9 @@ static SemaphoreHandle_t s_lock;
 static cam_state_t s_state = CAM_IDLE;
 static uint32_t s_applied_policy = CFG_CAM_POLICY_ON_DEMAND;
 static uint32_t s_applied_res = CFG_CAM_RES_QVGA;
+/* 用户配置的分辨率。追踪档会把生效分辨率盖成 QVGA，配置本身不动（退出追踪
+ * 后自动回到这里），遥测把两个值都报出去，页面设置表单回显用配置值。 */
+static uint32_t s_cfg_res = CFG_CAM_RES_QVGA;
 static uint32_t s_applied_quality = 12; /* 用户配置值 */
 /* 自适应画质：帧率到下限仍拥堵时提高 quality 数值（压缩更强、帧更小），
  * 网络恢复后还回用户配置。决策在纯 C 的 cam_quality 里，本文件只负责
@@ -248,6 +251,15 @@ static uint8_t soft_jpg_quality(uint32_t user_q)
     return (uint8_t)q;
 }
 
+/* 发布缓冲 / 快照缓冲的容量。JPEG 档装传感器直出的码流，用 camera_drv_max_jpeg
+ * 的实测余量；追踪档装的是 fmt2jpg 从原始帧软件编码的结果，体积分布完全不同
+ * （QVGA q=6 实测 39KB，已经超过传感器档 32KB 的上限），继续用后者的余量会
+ * 让带框预览和快照整帧被丢。软件编码的上界就是原始帧本身，按它给足。 */
+static size_t pub_cap_for(uint32_t res, bool track)
+{
+    return track ? camera_drv_max_raw(res) : camera_drv_max_jpeg(res);
+}
+
 /* 发布任务调用：分配两个原始帧槽和追踪档的快照缓冲。上一批槽还没回收干净时
  * 返回 false，让 init 等一等，不要叠着分配。 */
 static bool raw_slots_alloc(uint32_t res)
@@ -256,7 +268,7 @@ static bool raw_slots_alloc(uint32_t res)
         return false;
     }
     size_t cap = camera_drv_max_raw(res);
-    size_t snap_cap = camera_drv_max_jpeg(res);
+    size_t snap_cap = pub_cap_for(res, true);
     uint8_t *b0 = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     uint8_t *b1 = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     uint8_t *snap = heap_caps_malloc(snap_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -495,7 +507,7 @@ static void set_idle_locked(cam_state_t target)
 
 static bool alloc_pub_locked(uint32_t res)
 {
-    size_t cap = camera_drv_max_jpeg(res);
+    size_t cap = pub_cap_for(res, s_track_active);
     uint8_t *p = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (p == NULL) {
         ESP_LOGE(TAG, "PSRAM publish buffer alloc failed (%u B)", (unsigned)cap);
@@ -952,6 +964,7 @@ static void cam_task(void *arg)
 
         if (have_cfg) {
             s_cached_overlay = cfg_overlay;
+            s_cfg_res = cfg_res;
             if (cfg_fps_cap != s_user_fps_cap) {
                 s_user_fps_cap = cfg_fps_cap;
                 apply_rate_cap_locked();
@@ -992,8 +1005,13 @@ static void cam_task(void *arg)
                 }
             }
 
-            if (cfg_res != s_applied_res || cfg_quality != s_applied_quality) {
-                s_applied_res = cfg_res;
+            /* 追踪档固定 QVGA：框尺寸门限（16..160px）与 24×24 模板都按 QVGA
+             * 标定，更高分辨率下同一物体的框会翻倍、落在门限之外，单帧耗时与
+             * ctx 内存也同比例放大。配置里的 cam_res 不改，退出追踪后自动回到
+             * 用户设的分辨率；追踪期间用户在设置里改分辨率，等追踪结束才生效。 */
+            uint32_t want_res = s_track_requested ? CFG_CAM_RES_QVGA : cfg_res;
+            if (want_res != s_applied_res || cfg_quality != s_applied_quality) {
+                s_applied_res = want_res;
                 s_applied_quality = cfg_quality;
                 /* 用户改了画质就把自适应偏移清零，新配置是新的基准。 */
                 reset_quality_state((uint8_t)cfg_quality);
@@ -1323,6 +1341,7 @@ esp_err_t bench_cam_start(cfg_params_t *cfg, SemaphoreHandle_t cfg_mutex)
 
     s_applied_policy = cfg->cam_policy;
     s_applied_res = cfg->cam_res;
+    s_cfg_res = cfg->cam_res;
     s_applied_quality = cfg->cam_quality;
     reset_quality_state((uint8_t)cfg->cam_quality);
     s_user_fps_cap = cfg->cam_fps_cap;
@@ -1665,6 +1684,7 @@ void bench_cam_get_status(telem_cam_status_t *out)
     out->streaming = s_stream_active;
     out->clients = s_stream_active ? 1 : 0;
     out->res = res_str(s_applied_res);
+    out->res_cfg = res_str(s_cfg_res);
     out->quality = (uint8_t)s_applied_quality;
     out->quality_eff = s_quality.applied;
     out->fps_cap = (uint8_t)cam_rate_cap(&s_rate);

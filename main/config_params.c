@@ -78,6 +78,9 @@ void cfg_params_default(cfg_params_t *cfg)
     cfg->track_deadband_px = 6.0f;
     cfg->track_score_thr = 0.35f;
     cfg->track_ncc_thr = 0.55f;
+    /* 比 tracker 组件默认的 0.60 低：参考图来自手机相机，与实拍画面的光照和
+     * 白平衡不是同一套，0.60 在现场基本锁不上。 */
+    cfg->track_hist_thr = 0.40f;
     cfg->track_stream_div = 2;
 }
 
@@ -260,6 +263,11 @@ esp_err_t cfg_params_validate(const cfg_params_t *cfg, const char *field)
     } else if (strcmp(field, "track_ncc_thr") == 0) {
         if (cfg->track_ncc_thr < CFG_TRACK_NCC_THR_MIN ||
             cfg->track_ncc_thr > CFG_TRACK_NCC_THR_MAX) {
+            return ESP_ERR_INVALID_ARG;
+        }
+    } else if (strcmp(field, "track_hist_thr") == 0) {
+        if (cfg->track_hist_thr < CFG_TRACK_HIST_THR_MIN ||
+            cfg->track_hist_thr > CFG_TRACK_HIST_THR_MAX) {
             return ESP_ERR_INVALID_ARG;
         }
     } else if (strcmp(field, "track_stream_div") == 0) {
@@ -554,6 +562,18 @@ static void pack_v10_segment(const cfg_params_t *cfg, uint8_t *buf)
     memcpy(buf + 164, &cfg->track_ncc_thr, 4);
 }
 
+/* ---- v11 段（168..171）：颜色直方图门限 ---- */
+
+static void pack_v11_segment(const cfg_params_t *cfg, uint8_t *buf)
+{
+    memcpy(buf + 168, &cfg->track_hist_thr, 4);
+}
+
+static void unpack_v11_segment(const uint8_t *buf, cfg_params_t *out)
+{
+    memcpy(&out->track_hist_thr, buf + 168, 4);
+}
+
 static void unpack_v10_segment(const uint8_t *buf, cfg_params_t *out)
 {
     out->auto_src = buf[136];
@@ -582,6 +602,7 @@ esp_err_t cfg_params_pack(const cfg_params_t *cfg, uint8_t *buf, size_t len)
     pack_v8_segment(cfg, buf);
     pack_v9_segment(cfg, buf);
     pack_v10_segment(cfg, buf);
+    pack_v11_segment(cfg, buf);
     return ESP_OK;
 }
 
@@ -687,6 +708,21 @@ esp_err_t cfg_params_unpack(const uint8_t *buf, size_t len, cfg_params_t *out)
         unpack_v9_segment(buf, out);
         return ESP_OK; /* 物体跟随保持默认（auto_src=IMU）；上层随后回写 v10 */
     }
+    if (buf[0] == CFG_PARAMS_BLOB_VERSION_10) {
+        if (len < CFG_PARAMS_BLOB_SIZE_V10) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        unpack_v1_segment(buf, out);
+        unpack_v3_segment(buf, out);
+        unpack_v4_segment(buf, out);
+        unpack_v5_segment(buf, out);
+        unpack_v6_segment(buf, out);
+        unpack_v7_segment(buf, out);
+        unpack_v8_segment(buf, out);
+        unpack_v9_segment(buf, out);
+        unpack_v10_segment(buf, out);
+        return ESP_OK; /* 直方图门限保持默认；上层随后回写 v11 */
+    }
     if (buf[0] == CFG_PARAMS_BLOB_VERSION) {
         if (len < CFG_PARAMS_BLOB_SIZE) {
             return ESP_ERR_INVALID_ARG;
@@ -700,6 +736,7 @@ esp_err_t cfg_params_unpack(const uint8_t *buf, size_t len, cfg_params_t *out)
         unpack_v8_segment(buf, out);
         unpack_v9_segment(buf, out);
         unpack_v10_segment(buf, out);
+        unpack_v11_segment(buf, out);
         return ESP_OK;
     }
     return ESP_ERR_INVALID_VERSION;
