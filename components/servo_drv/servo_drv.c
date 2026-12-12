@@ -183,16 +183,18 @@ const servo_act_ops_t servo_ledc_ops = {
 /* ---- 自控舵机组 ---- */
 
 esp_err_t servo_ledc_auto_init(servo_ledc_auto_t *s, int gpio_a, int gpio_b,
-                               uint32_t center_us)
+                               const uint32_t center_us[SERVO_LEDC_AUTO_CHANNELS])
 {
-    if (s == NULL) {
+    if (s == NULL || center_us == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
     if (s->inited) {
         return ESP_OK;
     }
-    if (center_us < SERVO_ACT_MIN_US || center_us > SERVO_ACT_MAX_US) {
-        return ESP_ERR_INVALID_ARG;
+    for (int i = 0; i < SERVO_LEDC_AUTO_CHANNELS; i++) {
+        if (center_us[i] < SERVO_ACT_MIN_US || center_us[i] > SERVO_ACT_MAX_US) {
+            return ESP_ERR_INVALID_ARG;
+        }
     }
 
     esp_err_t err = servo_timer_config();
@@ -209,7 +211,7 @@ esp_err_t servo_ledc_auto_init(servo_ledc_auto_t *s, int gpio_a, int gpio_b,
             .channel = servo_auto_ch(i),
             .intr_type = LEDC_INTR_DISABLE,
             .timer_sel = SERVO_LEDC_TIMER,
-            .duty = us_to_duty(center_us),
+            .duty = us_to_duty(center_us[i]),
             .hpoint = 0,
         };
         err = ledc_channel_config(&chan);
@@ -219,11 +221,11 @@ esp_err_t servo_ledc_auto_init(servo_ledc_auto_t *s, int gpio_a, int gpio_b,
             return err;
         }
         s->gpio[i] = gpios[i];
-        s->target_us[i] = center_us;
+        s->target_us[i] = center_us[i];
         /* 与差速组不同：这里直接出波。这一组当前没有策略链补位，上电后
-         * 输出中位就是"它的工作状态"——示波器一夹就能验证两路口通没通。 */
+         * 输出中立位就是"它的工作状态"——示波器一夹就能验证两路口通没通。 */
         err = ledc_set_duty(SERVO_LEDC_SPEED_MODE, servo_auto_ch(i),
-                            us_to_duty(center_us));
+                            us_to_duty(center_us[i]));
         if (err == ESP_OK) {
             err = ledc_update_duty(SERVO_LEDC_SPEED_MODE, servo_auto_ch(i));
         }
@@ -231,6 +233,7 @@ esp_err_t servo_ledc_auto_init(servo_ledc_auto_t *s, int gpio_a, int gpio_b,
             ESP_LOGE(TAG, "自控组通道%d 启动输出失败: %d", i, err);
             return err;
         }
+        s->output_on[i] = true;
     }
     s->inited = true;
 
@@ -239,8 +242,9 @@ esp_err_t servo_ledc_auto_init(servo_ledc_auto_t *s, int gpio_a, int gpio_b,
         ESP_LOGW(TAG, "自控组实际频率 %luHz 偏离 %dHz", (unsigned long)actual_hz,
                  SERVO_LEDC_FREQ_HZ);
     }
-    ESP_LOGI(TAG, "LEDC 自控舵机就绪 1=GPIO%d 2=GPIO%d 中位%luµs 实际%luHz",
-             gpio_a, gpio_b, (unsigned long)center_us, (unsigned long)actual_hz);
+    ESP_LOGI(TAG, "LEDC 自控舵机就绪 1=GPIO%d(%luµs) 2=GPIO%d(%luµs) 实际%luHz",
+             gpio_a, (unsigned long)center_us[0], gpio_b, (unsigned long)center_us[1],
+             (unsigned long)actual_hz);
     return ESP_OK;
 }
 
@@ -255,8 +259,10 @@ esp_err_t servo_ledc_auto_set_us(servo_ledc_auto_t *s, uint8_t ch, uint32_t us)
     if (us < SERVO_ACT_MIN_US || us > SERVO_ACT_MAX_US) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (s->target_us[ch] == us) {
-        return ESP_OK; /* 目标没变不写寄存器，与差速组同款幂等 */
+    /* 目标没变且通道在出波才跳过写寄存器：停过波的通道必须重新拉起，
+     * 否则从模拟模型切回 LEDC 时输出会静默消失。 */
+    if (s->target_us[ch] == us && s->output_on[ch]) {
+        return ESP_OK;
     }
     s->target_us[ch] = us;
     esp_err_t err = ledc_set_duty(SERVO_LEDC_SPEED_MODE, servo_auto_ch(ch),
@@ -264,7 +270,11 @@ esp_err_t servo_ledc_auto_set_us(servo_ledc_auto_t *s, uint8_t ch, uint32_t us)
     if (err != ESP_OK) {
         return err;
     }
-    return ledc_update_duty(SERVO_LEDC_SPEED_MODE, servo_auto_ch(ch));
+    err = ledc_update_duty(SERVO_LEDC_SPEED_MODE, servo_auto_ch(ch));
+    if (err == ESP_OK) {
+        s->output_on[ch] = true;
+    }
+    return err;
 }
 
 esp_err_t servo_ledc_auto_stop(servo_ledc_auto_t *s, uint8_t ch)
@@ -275,5 +285,9 @@ esp_err_t servo_ledc_auto_stop(servo_ledc_auto_t *s, uint8_t ch)
     if (!s->inited) {
         return ESP_ERR_INVALID_STATE;
     }
-    return ledc_stop(SERVO_LEDC_SPEED_MODE, servo_auto_ch(ch), 0);
+    esp_err_t err = ledc_stop(SERVO_LEDC_SPEED_MODE, servo_auto_ch(ch), 0);
+    if (err == ESP_OK) {
+        s->output_on[ch] = false;
+    }
+    return err;
 }

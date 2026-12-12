@@ -139,6 +139,47 @@ static void test_phase_from_str(void)
     TEST_ASSERT_EQUAL_INT(TELEM_PHASE_UNKNOWN, telem_phase_from_str(NULL));
 }
 
+/* 二期：C3 → 车端 IMU 姿态帧 */
+static void test_parse_imu_frame(void)
+{
+    static const char *frame =
+        "{\"type\":\"imu\",\"ver\":1,\"t\":12345,\"yaw\":-12.30,"
+        "\"pitch\":4.50,\"valid\":true,\"calibrating\":false,"
+        "\"mag\":[123.0,-456.0,789.0]}";
+    telem_imu_view_t v;
+    TEST_ASSERT_TRUE(telem_imu_parse(frame, strlen(frame), &v));
+    TEST_ASSERT_EQUAL_UINT32(12345, v.t_ms);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, -12.30f, v.yaw_deg);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 4.50f, v.pitch_deg);
+    TEST_ASSERT_TRUE(v.valid);
+    TEST_ASSERT_FALSE(v.calibrating);
+    TEST_ASSERT_TRUE(v.has_mag);
+    TEST_ASSERT_FLOAT_WITHIN(0.1f, 789.0f, v.mag[2]);
+
+    /* 校准帧：角度可能为 0，但 valid=false 必须能被车端读到 */
+    static const char *cal =
+        "{\"type\":\"imu\",\"yaw\":0,\"pitch\":0,\"valid\":false,"
+        "\"calibrating\":true}";
+    TEST_ASSERT_TRUE(telem_imu_parse(cal, strlen(cal), &v));
+    TEST_ASSERT_FALSE(v.valid);
+    TEST_ASSERT_TRUE(v.calibrating);
+    TEST_ASSERT_FALSE(v.has_mag);
+}
+
+static void test_parse_imu_rejects_unknown(void)
+{
+    telem_imu_view_t v;
+    static const char *newer =
+        "{\"type\":\"imu\",\"ver\":99,\"yaw\":1,\"pitch\":2}";
+    TEST_ASSERT_FALSE(telem_imu_parse(newer, strlen(newer), &v));
+    static const char *wrong_type =
+        "{\"type\":\"telemetry\",\"yaw\":1,\"pitch\":2}";
+    TEST_ASSERT_FALSE(telem_imu_parse(wrong_type, strlen(wrong_type), &v));
+    static const char *no_angles = "{\"type\":\"imu\",\"valid\":true}";
+    TEST_ASSERT_FALSE(telem_imu_parse(no_angles, strlen(no_angles), &v));
+    TEST_ASSERT_FALSE(telem_imu_parse(NULL, 0, &v));
+}
+
 NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_parse_full_frame, "test_parse_full_frame", __LINE__);
     UnityDefaultTestRun(test_parse_servo_cmd_detents, "test_parse_servo_cmd_detents", __LINE__);
@@ -146,4 +187,7 @@ NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_parse_tolerates_new_fields, "test_parse_tolerates_new_fields", __LINE__);
     UnityDefaultTestRun(test_parse_bad_input, "test_parse_bad_input", __LINE__);
     UnityDefaultTestRun(test_phase_from_str, "test_phase_from_str", __LINE__);
+    UnityDefaultTestRun(test_parse_imu_frame, "test_parse_imu_frame", __LINE__);
+    UnityDefaultTestRun(test_parse_imu_rejects_unknown, "test_parse_imu_rejects_unknown",
+                        __LINE__);
 )

@@ -205,6 +205,47 @@ static void test_block_fits_budget(void)
     TEST_ASSERT_TRUE(used < 900);
 }
 
+/* 9. 自控舵机块：反转/中立位/指令/到达各字段独立，src 如实回显 */
+static void test_servo_auto_block(void)
+{
+    servo_auto_render_state_t a;
+    memset(&a, 0, sizeof(a));
+    a.src = "ledc";
+    a.sim = false;
+    a.ch[0].invert = false;
+    a.ch[0].neutral_us = 1500;
+    a.ch[0].target_us = 1500;
+    a.ch[0].cur_us = 1500.0f;
+    a.ch[0].reached = true;
+    a.ch[1].invert = true;
+    a.ch[1].neutral_us = 1400;
+    a.ch[1].target_us = 1600;
+    a.ch[1].cur_us = 1550.5f;
+    a.ch[1].reached = false;
+
+    char buf[1024];
+    size_t used = 0;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, servo_auto_render_block(&a, buf, sizeof(buf), &used));
+    assert_contains(buf, "\"type\":\"servo_auto\"");
+    assert_contains(buf, "\"src\":\"ledc\",\"sim\":false");
+    assert_contains(buf, "\"i\":0,\"invert\":false,\"neutral_us\":1500,\"target_us\":1500");
+    assert_contains(buf, "\"i\":1,\"invert\":true,\"neutral_us\":1400,\"target_us\":1600");
+    assert_contains(buf, "\"cur_us\":1550.5,\"reached\":false");
+    TEST_ASSERT_TRUE(used < 300);
+
+    /* 模拟模型在跑时 src 报 sim，模拟开关同步 */
+    a.src = "sim";
+    a.sim = true;
+    servo_auto_render_block(&a, buf, sizeof(buf), &used);
+    assert_contains(buf, "\"src\":\"sim\",\"sim\":true");
+
+    char tiny[16];
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_SIZE,
+                          servo_auto_render_block(&a, tiny, sizeof(tiny), &used));
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG,
+                          servo_auto_render_block(NULL, buf, sizeof(buf), &used));
+}
+
 NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_all_required_fields, "test_all_required_fields", __LINE__);
     UnityDefaultTestRun(test_phase_strings, "test_phase_strings", __LINE__);
@@ -215,4 +256,5 @@ NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_buffer_too_small, "test_buffer_too_small", __LINE__);
     UnityDefaultTestRun(test_deterministic, "test_deterministic", __LINE__);
     UnityDefaultTestRun(test_block_fits_budget, "test_block_fits_budget", __LINE__);
+    UnityDefaultTestRun(test_servo_auto_block, "test_servo_auto_block", __LINE__);
 )

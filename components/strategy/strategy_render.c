@@ -83,3 +83,41 @@ esp_err_t servo_render_block(const servo_render_state_t *rs,
     *used = off;
     return ESP_OK;
 }
+
+esp_err_t servo_auto_render_block(const servo_auto_render_state_t *rs,
+                                  char *buf, size_t len, size_t *used)
+{
+    if (rs == NULL || buf == NULL || used == NULL || len == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    size_t off = 0;
+
+#define RENDER_SNPRINTF(...) do { \
+        int n_ = snprintf((buf) + off, (len) - off, __VA_ARGS__); \
+        if (n_ < 0 || (size_t)n_ >= (len) - off) { return ESP_ERR_INVALID_SIZE; } \
+        off += (size_t)n_; \
+    } while (0)
+
+    RENDER_SNPRINTF("{\"type\":\"servo_auto\",\"src\":\"%s\",\"sim\":%s,\"ch\":[",
+                    (rs->src != NULL) ? rs->src : "sim", rs->sim ? "true" : "false");
+
+    for (int i = 0; i < SERVO_AUTO_RENDER_COUNT; i++) {
+        const servo_auto_render_chan_t *c = &rs->ch[i];
+        /* neutral_us 与 invert 是配置回显，target_us 是实际输出（已按 invert
+         * 镜像过）：页面既用它回填设置表单，又拿它画进度条，两者不能合并。 */
+        RENDER_SNPRINTF("%s{\"i\":%d,\"invert\":%s,\"neutral_us\":%u,"
+                        "\"target_us\":%u,\"cur_us\":%.1f,\"reached\":%s}",
+                        i ? "," : "",
+                        i, c->invert ? "true" : "false", (unsigned)c->neutral_us,
+                        (unsigned)c->target_us, (double)c->cur_us,
+                        c->reached ? "true" : "false");
+    }
+
+    RENDER_SNPRINTF("]}");
+
+#undef RENDER_SNPRINTF
+
+    buf[off] = '\0';
+    *used = off;
+    return ESP_OK;
+}

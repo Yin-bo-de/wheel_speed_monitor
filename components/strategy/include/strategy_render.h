@@ -1,10 +1,14 @@
 /*
  * strategy_render：舵机状态的遥测 JSON 块渲染，纯 C 无 IDF 依赖。
- * 输出 {"type":"servo",...} 对象文本（不含外层包裹），由 telemetry 框架
- * 拼进 collectors 数组。字段名/小数位即前端协议，固定不变。
+ * 输出 {"type":"servo",...} / {"type":"servo_auto",...} 对象文本（不含外层
+ * 包裹），由 telemetry 框架拼进 collectors 数组。字段名/小数位即前端协议，
+ * 固定不变。
  *
  * phase 字段是验证锁定策略的主要观测手段：锁定期间轮速差被自己的动作抹平，
  * 光看数值看不出状态机在做什么，必须把 idle/pending_sync/locked/probe 四态显式传出去。
+ *
+ * 自控舵机（J10/J11）不接策略链，单独一块：只有"中立位 → 输出"这一条关系，
+ * 元数据是反转与模拟开关，别让前端从策略块里猜。
  *
  * 刻意只吃基本类型（不引用 servo_act 的类型），渲染层不该反向依赖执行器组件。
  */
@@ -48,6 +52,28 @@ typedef struct {
 /* 渲染 JSON 块；buf 不足返回 ESP_ERR_INVALID_SIZE 且 used 不变。 */
 esp_err_t servo_render_block(const servo_render_state_t *rs,
                              char *buf, size_t len, size_t *used);
+
+/* ---- 自控舵机块（J10/J11，独立于差速策略链）---- */
+
+#define SERVO_AUTO_RENDER_COUNT 2
+
+typedef struct {
+    bool invert;        /* 输出反转（配置回显） */
+    uint16_t neutral_us; /* 中立位配置值 */
+    uint16_t target_us;  /* 实际目标脉宽（已含反转） */
+    float cur_us;        /* 到达脉宽（模拟模型给过程值；LEDC 无反馈=指令值） */
+    bool reached;
+} servo_auto_render_chan_t;
+
+typedef struct {
+    const char *src; /* "ledc" / "sim" / "none"：实际在跑的执行器 */
+    bool sim;        /* 模拟舵机开关（配置回显） */
+    servo_auto_render_chan_t ch[SERVO_AUTO_RENDER_COUNT];
+} servo_auto_render_state_t;
+
+/* 渲染 {"type":"servo_auto",...}；buf 不足返回 ESP_ERR_INVALID_SIZE。 */
+esp_err_t servo_auto_render_block(const servo_auto_render_state_t *rs,
+                                  char *buf, size_t len, size_t *used);
 
 /* 阶段名（"idle"/"pending_sync"/"locked"/"probe"），供渲染与测试共用。 */
 const char *strategy_phase_name(strategy_phase_t phase);

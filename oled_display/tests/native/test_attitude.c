@@ -1,0 +1,163 @@
+/* attitude 单测：用已知旋转生成磁场向量，验证解算与校准状态机。
+ *
+ * 生成公式（与 attitude.c 的模型互逆）：
+ *   m = R_z(yaw_right) · R_x(pitch_fwd) · m0
+ * 其中 +yaw 右转、+pitch 前倾，正是页面/车端的输出约定。 */
+#include <math.h>
+#include <string.h>
+
+#include "attitude.h"
+#include "unity.h"
+#include "unity_runner.h"
+
+#define PI_F 3.14159265358979323846f
+
+void setUp(void) {}
+void tearDown(void) {}
+
+/* 固定一个非轴向的参考磁场：三轴都有分量，两个旋转都可观测 */
+static const float M0[3] = {3200.0f, 1800.0f, -2400.0f};
+
+static void rotated_mag(float yaw_right, float pitch_fwd, float out[3])
+{
+    float yr = yaw_right * PI_F / 180.0f;
+    float pr = pitch_fwd * PI_F / 180.0f;
+    /* 先 R_x(pitch_fwd) */
+    float x1 = M0[0];
+    float y1 = cosf(pr) * M0[1] - sinf(pr) * M0[2];
+    float z1 = sinf(pr) * M0[1] + cosf(pr) * M0[2];
+    /* 再 R_z(yaw_right) */
+    out[0] = cosf(yr) * x1 - sinf(yr) * y1;
+    out[1] = sinf(yr) * x1 + cosf(yr) * y1;
+    out[2] = z1;
+}
+
+/* 喂满 3 秒校准，再喂若干帧让滤波/角度平滑收敛 */
+static void calibrate(attitude_t *a, uint32_t *t)
+{
+    attitude_out_t out;
+    for (int i = 0; i <= 60; i++) {
+        attitude_update(a, *t, M0, &out);
+        *t += 50;
+    }
+    TEST_ASSERT_TRUE(out.valid);
+}
+
+static void settle(attitude_t *a, uint32_t *t, const float mag[3],
+                   attitude_out_t *out)
+{
+    for (int i = 0; i < 80; i++) {
+        attitude_update(a, *t, mag, out);
+        *t += 50;
+    }
+}
+
+static void test_calibration_zeroes_attitude(void)
+{
+    attitude_t a;
+    uint32_t t = 0;
+    attitude_init(&a, t, 3000);
+    attitude_out_t out;
+
+    /* 校准期间不能输出有效角 */
+    attitude_update(&a, t, M0, &out);
+    TEST_ASSERT_TRUE(out.calibrating);
+    TEST_ASSERT_FALSE(out.valid);
+
+    calibrate(&a, &t);
+    settle(&a, &t, M0, &out);
+    TEST_ASSERT_FLOAT_WITHIN(0.5f, 0.0f, out.yaw_deg);
+    TEST_ASSERT_FLOAT_WITHIN(0.5f, 0.0f, out.pitch_deg);
+    TEST_ASSERT_TRUE(out.samples > 60);
+}
+
+static void test_yaw_right(void)
+{
+    attitude_t a;
+    uint32_t t = 0;
+    attitude_init(&a, t, 3000);
+    calibrate(&a, &t);
+
+    float m[3];
+    rotated_mag(35.0f, 0.0f, m);
+    attitude_out_t out;
+    settle(&a, &t, m, &out);
+    TEST_ASSERT_FLOAT_WITHIN(1.5f, 35.0f, out.yaw_deg);
+    TEST_ASSERT_FLOAT_WITHIN(1.5f, 0.0f, out.pitch_deg);
+}
+
+static void test_pitch_forward(void)
+{
+    attitude_t a;
+    uint32_t t = 0;
+    attitude_init(&a, t, 3000);
+    calibrate(&a, &t);
+
+    float m[3];
+    rotated_mag(0.0f, 20.0f, m);
+    attitude_out_t out;
+    settle(&a, &t, m, &out);
+    TEST_ASSERT_FLOAT_WITHIN(1.5f, 0.0f, out.yaw_deg);
+    TEST_ASSERT_FLOAT_WITHIN(1.5f, 20.0f, out.pitch_deg);
+}
+
+static void test_combined_rotation(void)
+{
+    attitude_t a;
+    uint32_t t = 0;
+    attitude_init(&a, t, 3000);
+    calibrate(&a, &t);
+
+    float m[3];
+    rotated_mag(30.0f, -15.0f, m);
+    attitude_out_t out;
+    settle(&a, &t, m, &out);
+    TEST_ASSERT_FLOAT_WITHIN(2.0f, 30.0f, out.yaw_deg);
+    TEST_ASSERT_FLOAT_WITHIN(2.0f, -15.0f, out.pitch_deg);
+}
+
+static void test_invalid_mag(void)
+{
+    attitude_t a;
+    uint32_t t = 0;
+    attitude_init(&a, t, 3000);
+    attitude_out_t out;
+    float zero[3] = {0.0f, 0.0f, 0.0f};
+    TEST_ASSERT_FALSE(attitude_update(&a, t, zero, &out));
+    TEST_ASSERT_FALSE(out.valid);
+    TEST_ASSERT_FALSE(attitude_update(&a, t, NULL, &out));
+    TEST_ASSERT_FALSE(out.valid);
+}
+
+static void test_recalibrate_at_angle(void)
+{
+    attitude_t a;
+    uint32_t t = 0;
+    attitude_init(&a, t, 3000);
+    calibrate(&a, &t);
+
+    /* 在偏转姿态下重新校准：新参考即位，角度应回零 */
+    float m[3];
+    rotated_mag(25.0f, 10.0f, m);
+    attitude_begin_calib(&a, t);
+    attitude_out_t out;
+    for (int i = 0; i <= 60; i++) {
+        attitude_update(&a, t, m, &out);
+        t += 50;
+    }
+    TEST_ASSERT_FALSE(out.calibrating);
+    settle(&a, &t, m, &out);
+    TEST_ASSERT_FLOAT_WITHIN(0.5f, 0.0f, out.yaw_deg);
+    TEST_ASSERT_FLOAT_WITHIN(0.5f, 0.0f, out.pitch_deg);
+}
+
+NATIVE_TEST_MAIN(
+    UnityDefaultTestRun(test_calibration_zeroes_attitude,
+                        "test_calibration_zeroes_attitude", __LINE__);
+    UnityDefaultTestRun(test_yaw_right, "test_yaw_right", __LINE__);
+    UnityDefaultTestRun(test_pitch_forward, "test_pitch_forward", __LINE__);
+    UnityDefaultTestRun(test_combined_rotation, "test_combined_rotation", __LINE__);
+    UnityDefaultTestRun(test_invalid_mag, "test_invalid_mag", __LINE__);
+    UnityDefaultTestRun(test_recalibrate_at_angle, "test_recalibrate_at_angle",
+                        __LINE__);
+)

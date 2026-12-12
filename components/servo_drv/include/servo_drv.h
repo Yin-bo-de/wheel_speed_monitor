@@ -61,20 +61,24 @@ extern const servo_act_ops_t servo_ledc_ops;
 /* ---- 自控舵机组（独立于策略链，将来由 MPU6050 姿态控制驱动）----
  *
  * 不复用 servo_act_ops_t：这一组不接策略状态机，只需要"设脉宽/停波"两个
- * 直给接口，套一层 ops 反而多出用不上的 step/get_state。初始化后立即输出
- * center_us（中位 1500µs），上电就能用示波器或真舵机验证两路口。
+ * 直给接口，套一层 ops 反而多出用不上的 step/get_state。初始化后立即按
+ * 各自的中立位出波，上电就能用示波器或真舵机验证两路口。
  *
- * 并发约定：只允许在任务启动前初始化一次；set_us/stop 将来由唯一控制方
- * 调用，与差速组一样不做跨任务加锁。 */
+ * 并发约定：只允许在任务启动后由唯一控制方初始化一次；set_us/stop 由同一个
+ * 任务调用，与差速组一样不做跨任务加锁。 */
 typedef struct {
     int gpio[SERVO_LEDC_AUTO_CHANNELS];
     uint32_t target_us[SERVO_LEDC_AUTO_CHANNELS];
+    /* 通道当前是否在出波：停波后即使目标值没变，set_us 也要重新写寄存器
+     * 把波形拉起来——否则"模拟 → LEDC"切回来时目标恰好没变，输出会静默消失。 */
+    bool output_on[SERVO_LEDC_AUTO_CHANNELS];
     bool inited;
 } servo_ledc_auto_t;
 
-/* 幂等：已初始化直接返回 ESP_OK。center_us 越出 SERVO_ACT_MIN/MAX_US 报参数错。 */
+/* 幂等：已初始化直接返回 ESP_OK。center_us 逐通道给定，作为各通道的首个
+ * 输出值（通常就是配置里的中立位）；越出 SERVO_ACT_MIN/MAX_US 报参数错。 */
 esp_err_t servo_ledc_auto_init(servo_ledc_auto_t *s, int gpio_a, int gpio_b,
-                               uint32_t center_us);
+                               const uint32_t center_us[SERVO_LEDC_AUTO_CHANNELS]);
 esp_err_t servo_ledc_auto_set_us(servo_ledc_auto_t *s, uint8_t ch, uint32_t us);
 /* 停波 = 舵机脱力，输出钉低（与差速组停波同一语义）。 */
 esp_err_t servo_ledc_auto_stop(servo_ledc_auto_t *s, uint8_t ch);

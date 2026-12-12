@@ -1,7 +1,11 @@
 /* sim_source 实现：见头文件注释。 */
+#include <math.h>
 #include <string.h>
 
 #include "sim_source.h"
+
+/* 最小脉冲间隔（µs）：再短就没有物理意义，也避免 while 里空转。 */
+#define SIM_MIN_PERIOD_US 1.0
 
 void sim_source_init(sim_source_t *src)
 {
@@ -10,9 +14,42 @@ void sim_source_init(sim_source_t *src)
 
 void sim_source_set_target_rpm(sim_source_t *src, uint8_t ch, float rpm)
 {
-    if (ch < SIM_SOURCE_CHANNELS) {
-        src->target_rpm[ch] = rpm;
+    if (ch >= SIM_SOURCE_CHANNELS) {
+        return;
     }
+    if (rpm < 0.0f) {
+        rpm = 0.0f;
+    }
+    /* 采样任务每 50ms 下发同一目标：不重复排期，否则倒计时会被不断顺延。 */
+    if (rpm == src->target_rpm[ch]) {
+        return;
+    }
+    src->target_rpm[ch] = rpm;
+
+    if (rpm <= 0.0f) {
+        src->period_us[ch] = 0.0;
+        src->to_next_us[ch] = 0.0;
+        return;
+    }
+
+    double period = 60000000.0 / (double)rpm; /* 1e6µs / 每秒转数 */
+    if (period < SIM_MIN_PERIOD_US) {
+        period = SIM_MIN_PERIOD_US;
+    }
+    src->period_us[ch] = period;
+
+    if (!src->has_pulse[ch]) {
+        /* 首次起转：没有历史沿可对齐，从现在起算一个完整周期。 */
+        src->to_next_us[ch] = period;
+        return;
+    }
+
+    /* 变速：从上一个脉冲起算，下一个间隔就是新周期，平均频率不漂。
+     * 若该时刻已经过去（降速太猛），从当前时刻重新等一个周期——补发一串
+     * 脉冲会让计数器在一拍里跳几十个，真假难辨。 */
+    const double since_us = (double)(int32_t)(src->last_pulse_vtime[ch] - src->vtime_us);
+    const double remain = since_us + period;
+    src->to_next_us[ch] = (remain > 0.0) ? remain : period;
 }
 
 void sim_source_step(sim_source_t *src, uint32_t window_ms)
@@ -20,33 +57,28 @@ void sim_source_step(sim_source_t *src, uint32_t window_ms)
     src->vtime_us += window_ms * 1000u;
 
     for (uint8_t ch = 0; ch < SIM_SOURCE_CHANNELS; ch++) {
-        /* 每窗口期望增量 = RPM × (窗口秒 / 60)；
-         * 用累积误差取整（Bresenham 式），长时间平均频率精确等于目标。 */
-        const double delta_f = (double)src->target_rpm[ch] / 60.0 *
-                               (double)window_ms / 1000.0;
-        src->acc[ch] += delta_f;
-        /* 钳位防止异常配置导致累积器爆炸（正常目标下 |acc| < 1 恒成立） */
-        if (src->acc[ch] > 65536.0) {
-            src->acc[ch] = 65536.0;
+        const double period = src->period_us[ch];
+        if (period <= 0.0) {
+            continue; /* 停转：不再排期，间隔过期由 period_us() 判定 */
         }
-        const uint32_t emit = (uint32_t)src->acc[ch];
-        src->acc[ch] -= (double)emit;
-        src->counter[ch] = (uint16_t)(src->counter[ch] + emit); /* 自然回绕 */
 
-        if (emit > 0) {
-            /* 与真实 ISR 对齐：首次 emit 只设基准不产间隔（第一个沿无前序）。
-             * 第二次起 span = 跨窗口跨度，低速时如实反映真实周期。
-             * 附加 ±3µs 确定性纹波：真实电机存在微小转速纹波，逐位相同的
-             * 间隔会让采集器的"首样本挂起等不同值"永远等不到提升（恒速
-             * 模拟时读数无法出现）；µs 级抖动对策略层无影响。 */
+        src->to_next_us[ch] -= (double)window_ms * 1000.0;
+        while (src->to_next_us[ch] <= 0.0) {
+            /* 脉冲时刻 = 当前虚拟时间回推 to_next（≤0），四舍五入到 µs；
+             * 小数部分留在倒计时里，长期平均周期不会漂。 */
+            const uint32_t t = src->vtime_us +
+                               (uint32_t)(int32_t)llround(src->to_next_us[ch]);
             if (src->has_pulse[ch]) {
-                uint32_t span = src->vtime_us - src->last_pulse_vtime[ch];
-                src->last_period_us[ch] = span / emit + (src->counter[ch] & 3u);
+                /* 间隔取两次脉冲的虚拟时刻差；附加 ±3µs 确定性纹波，
+                 * 让采集器"首样本等不同值提升基准"能等到第二拍。 */
+                src->last_period_us[ch] =
+                    (t - src->last_pulse_vtime[ch]) + (src->counter[ch] & 3u);
             }
-            src->last_pulse_vtime[ch] = src->vtime_us;
+            src->last_pulse_vtime[ch] = t;
             src->has_pulse[ch] = true;
+            src->counter[ch] = (uint16_t)(src->counter[ch] + 1u);
+            src->to_next_us[ch] += period;
         }
-        /* emit==0：间隔不变（保留上次值），过期由 period_us 判定 */
     }
 }
 

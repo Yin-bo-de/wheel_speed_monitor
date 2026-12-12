@@ -1,0 +1,499 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OLED 轮速显示屏</title>
+<style>
+  body { font-family: -apple-system, "PingFang SC", sans-serif; margin: 0; padding: 16px; background: #f5f5f7; color: #1d1d1f; }
+  h1 { font-size: 20px; margin: 0 0 12px; }
+  section { background: #fff; border-radius: 10px; padding: 14px 16px; margin-bottom: 12px; }
+  h2 { font-size: 15px; margin: 0 0 10px; }
+  .row { display: flex; justify-content: space-between; padding: 3px 0; font-size: 14px; }
+  .row span:first-child { color: #6e6e73; }
+  form label { display: block; font-size: 13px; color: #6e6e73; margin: 10px 0 2px; }
+  input { width: 100%; box-sizing: border-box; padding: 8px; font-size: 15px; border: 1px solid #d2d2d7; border-radius: 8px; }
+  .hint { font-size: 12px; color: #86868b; margin-top: 2px; }
+  button { margin-top: 14px; padding: 10px 18px; font-size: 15px; border: 0; border-radius: 8px; background: #0071e3; color: #fff; }
+  button.gray { background: #86868b; }
+  button:disabled { opacity: .5; }
+  progress { width: 100%; margin-top: 10px; }
+  .msg { font-size: 13px; margin-top: 8px; min-height: 18px; }
+  .ok { color: #1a7f37; }
+  .err { color: #c0392b; }
+  .tag { display: inline-block; font-size: 12px; font-weight: 500; padding: 2px 9px;
+         border-radius: 999px; background: #e8e8ed; color: #3a3a3c; margin-left: 6px;
+         vertical-align: middle; }
+  .tag.ok { background: #e3f6e8; color: #1a7f37; }
+  .tag.warn { background: #fff4e0; color: #a05a00; }
+  .tag.err { background: #fde8e6; color: #c0392b; }
+  .att-grid { display: grid; grid-template-columns: minmax(240px, 420px) 1fr;
+              gap: 14px; align-items: start; }
+  @media (max-width: 680px) { .att-grid { grid-template-columns: 1fr; } }
+  #view3d { width: 100%; height: auto; display: block; border-radius: 12px; }
+  .att-kv { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .att-kv > div { background: #f5f5f7; border-radius: 8px; padding: 8px 10px; }
+  .att-kv span { display: block; font-size: 12px; color: #6e6e73; }
+  .att-kv b { font-size: 19px; font-variant-numeric: tabular-nums; }
+  .bar { height: 8px; background: #e8e8ed; border-radius: 999px; overflow: hidden;
+         margin-top: 10px; }
+  .bar > div { height: 100%; width: 0; background: #0071e3; transition: width .15s linear; }
+</style>
+</head>
+<body>
+<h1>OLED 轮速显示屏</h1>
+
+<section>
+  <h2>姿态控制 <span class="tag" id="attState">连接中…</span></h2>
+  <div class="att-grid">
+    <canvas id="view3d" width="420" height="340"></canvas>
+    <div>
+      <div class="att-kv">
+        <div><span>左右旋转 yaw</span><b id="attYaw">-</b></div>
+        <div><span>前后倾斜 pitch</span><b id="attPitch">-</b></div>
+        <div><span>姿态来源</span><b id="attSource" style="font-size:16px">-</b></div>
+        <div><span>数据年龄</span><b id="attAge">-</b></div>
+      </div>
+      <div id="mpuRows">
+        <div class="row" style="margin-top:10px"><span>角速度 X / Y / Z (dps)</span><b id="attGyro">-</b></div>
+        <div class="row"><span>加速度 X / Y / Z (g)</span><b id="attAccel">-</b></div>
+        <div class="row"><span>陀螺零偏 (dps)</span><b id="attBias">-</b></div>
+        <div class="row"><span>芯片温度</span><b id="attTemp">-</b></div>
+        <div class="row" id="attMagRow" style="display:none"><span>磁力计修正中 · 磁场强度</span><b id="attMagAssist">-</b></div>
+      </div>
+      <div id="qmcRows" style="display:none">
+        <div class="row" style="margin-top:10px"><span>磁场 X / Y / Z (mG)</span><b id="attMag">-</b></div>
+        <div class="row"><span>磁场强度</span><b id="attMagNorm">-</b></div>
+        <div class="row"><span>参考向量</span><b id="attRef">-</b></div>
+      </div>
+      <div class="bar"><div id="attBar"></div></div>
+      <div style="display:flex;gap:10px;align-items:center;margin-top:12px;flex-wrap:wrap">
+        <button id="calibBtn" onclick="doCalib()">一键校准</button>
+        <span class="hint" id="calibHint">保持静止 3 秒</span>
+      </div>
+      <div class="msg" id="calibMsg"></div>
+      <p class="hint" id="attHint">开机自动用前 3 秒的静止姿态做零点；校准期间车端两路
+        自控舵机自动回中立位，C3 掉线或数据无效时车端也会回中。</p>
+    </div>
+  </div>
+</section>
+
+<section>
+  <h2>设备信息</h2>
+  <div class="row"><span>固件版本</span><b id="version">-</b></div>
+  <div class="row"><span>IP 地址</span><b id="ip">-</b></div>
+  <div class="row"><span>配置热点</span><b>oled-setup · 192.168.7.1</b></div>
+  <div class="row"><span>WiFi 信号</span><b id="rssi">-</b></div>
+  <div class="row"><span>数据链路</span><b id="link">-</b></div>
+  <button class="gray" onclick="loadInfo()">刷新</button>
+</section>
+
+<section>
+  <h2>参数配置</h2>
+  <form id="cfgForm" onsubmit="return saveCfg(event)">
+    <label>WiFi 名称</label>
+    <input id="ssid" maxlength="32" required>
+    <label>WiFi 密码</label>
+    <input id="pass" maxlength="64" type="password" placeholder="开放热点留空">
+    <label>服务端地址</label>
+    <input id="server_uri" maxlength="64" placeholder="ws://192.168.4.1/ws">
+    <div class="hint">留空就自动连网关，车上是 192.168.4.1。端口不一样时填完整地址，比如 ws://192.168.2.1:8080/ws。</div>
+    <label>轮胎直径（mm）</label>
+    <input id="diam_mm" type="number" step="0.1" min="20" max="200" required>
+    <div class="hint">车速换算用，跟车端的轮径配置各配各的。</div>
+    <label>断开判定阈值（ms）</label>
+    <input id="disconnect_ms" type="number" step="100" min="500" max="10000" required>
+    <div class="hint">连续这么久收不到数据就判定断开，屏幕清成断开标记。</div>
+    <button type="submit">保存并重启</button>
+    <div class="msg" id="cfgMsg"></div>
+  </form>
+</section>
+
+<section>
+  <h2>固件升级</h2>
+  <div class="row"><span>当前分区</span><b id="running">-</b></div>
+  <div class="row"><span>备用分区</span><b id="other">-</b></div>
+  <input id="fwFile" type="file" accept=".bin">
+  <progress id="otaProg" value="0" max="100" style="display:none"></progress>
+  <button onclick="doOta()" id="otaBtn">上传并升级</button>
+  <button class="gray" onclick="doRollback()">回退上一版</button>
+  <div class="hint">升级过程中别断电。完成后设备自动重启，新固件起不来会自己退回上一版。</div>
+  <div class="msg" id="otaMsg"></div>
+</section>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+/* 表单被用户改过就不再自动回填：3 秒轮询抢在点「保存」之前把旧值
+ * 刷回去，会把刚填的配置顶掉（真机踩过），回填只在没动过时做 */
+let cfgTouched = false;
+$("cfgForm").addEventListener("input", () => { cfgTouched = true; });
+
+async function loadInfo() {
+  try {
+    const r = await fetch("/api/info");
+    const d = await r.json();
+    $("version").textContent = d.version || "-";
+    $("ip").textContent = d.ip || "(还没拿到 IP)";
+    $("rssi").textContent = d.rssi ? d.rssi + " dBm" : "-";
+    if (d.frame_age_ms >= 0) {
+      $("link").textContent = "在线，最近一帧 " + (d.frame_age_ms / 1000).toFixed(1) + " 秒前";
+    } else {
+      $("link").textContent = "还没收到数据";
+    }
+    if (!cfgTouched) {
+      $("ssid").value = d.cfg.ssid;
+      $("pass").value = d.cfg.pass;
+      $("server_uri").value = d.cfg.server_uri;
+      $("diam_mm").value = d.cfg.diam_mm;
+      $("disconnect_ms").value = d.cfg.disconnect_ms;
+    }
+    const o = await (await fetch("/api/ota/info")).json();
+    $("running").textContent = o.running + "（" + (o.version || "?") + "）";
+    $("other").textContent = o.other + "（" + (o.other_state) + (o.other_version ? "，" + o.other_version : "") + "）";
+  } catch (e) {
+    $("link").textContent = "页面连不上设备";
+  }
+}
+
+async function saveCfg(ev) {
+  ev.preventDefault();
+  const msg = $("cfgMsg");
+  msg.className = "msg";
+  msg.textContent = "保存中……";
+  try {
+    const body = {
+      ssid: $("ssid").value,
+      pass: $("pass").value,
+      server_uri: $("server_uri").value.trim(),
+      diam_mm: parseFloat($("diam_mm").value),
+      disconnect_ms: parseInt($("disconnect_ms").value, 10),
+    };
+    const r = await fetch("/api/cfg", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error || "保存失败");
+    msg.className = "msg ok";
+    msg.textContent = "已保存（WiFi: " + body.ssid + "），设备正在重启。等它连上 WiFi 再点刷新。";
+  } catch (e) {
+    msg.className = "msg err";
+    msg.textContent = e.message;
+  }
+  return false;
+}
+
+function doOta() {
+  const f = $("fwFile").files[0];
+  const msg = $("otaMsg");
+  if (!f) {
+    msg.className = "msg err";
+    msg.textContent = "先选固件包";
+    return;
+  }
+  const xhr = new XMLHttpRequest();
+  xhr.open("POST", "/api/ota/upload");
+  xhr.upload.onprogress = (e) => {
+    if (e.lengthComputable) {
+      $("otaProg").style.display = "block";
+      $("otaProg").value = (e.loaded / e.total) * 100;
+    }
+  };
+  xhr.onload = () => {
+    let d = {};
+    try { d = JSON.parse(xhr.responseText); } catch (e) {}
+    if (d.ok) {
+      msg.className = "msg ok";
+      msg.textContent = "升级成功，设备正在重启。等约 10 秒再点刷新。";
+    } else {
+      msg.className = "msg err";
+      msg.textContent = d.error || ("升级失败（" + xhr.status + "）");
+    }
+    $("otaProg").style.display = "none";
+    $("otaBtn").disabled = false;
+  };
+  xhr.onerror = () => {
+    msg.className = "msg err";
+    msg.textContent = "上传中断了，看看网络再试";
+    $("otaProg").style.display = "none";
+    $("otaBtn").disabled = false;
+  };
+  $("otaBtn").disabled = true;
+  msg.className = "msg";
+  msg.textContent = "上传中……";
+  /* 直接发原始文件字节：FormData 的 multipart 信封会被当固件写进
+   * flash，镜像校验必挂，服务端按原始流收 */
+  xhr.setRequestHeader("Content-Type", "application/octet-stream");
+  xhr.send(f);
+}
+
+async function doRollback() {
+  const msg = $("otaMsg");
+  msg.className = "msg";
+  msg.textContent = "切换中……";
+  try {
+    const r = await fetch("/api/ota/rollback", { method: "POST" });
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error || "回退失败");
+    msg.className = "msg ok";
+    msg.textContent = "已切到 " + (d.version || "上一版") + "，设备正在重启。";
+  } catch (e) {
+    msg.className = "msg err";
+    msg.textContent = e.message;
+  }
+}
+
+/* ---------------- 姿态控制：实时数据 + 3D 模拟器 ---------------- */
+
+const CV = $("view3d");
+const CX = CV.getContext("2d");
+
+/* 固定相机：从上前方看向原点，世界坐标 x 右 / y 前 / z 上 */
+const EYE = [4.4, -5.4, 5.0], TGT = [0, 0, 0.25];
+function vsub(a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; }
+function vdot(a, b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+function vcross(a, b) {
+  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2],
+          a[0] * b[1] - a[1] * b[0]];
+}
+function vnorm(a) {
+  const l = Math.hypot(a[0], a[1], a[2]) || 1;
+  return [a[0] / l, a[1] / l, a[2] / l];
+}
+const CAM_FWD = vnorm(vsub(TGT, EYE));
+const CAM_RIGHT = vnorm(vcross(CAM_FWD, [0, 0, 1]));
+const CAM_UP = vnorm(vcross(CAM_RIGHT, CAM_FWD));
+
+function project(p) {
+  const d = vsub(p, EYE);
+  const x = vdot(d, CAM_RIGHT), y = vdot(d, CAM_UP);
+  const z = Math.max(0.3, vdot(d, CAM_FWD));
+  const f = Math.min(CV.width, CV.height) * 1.75;
+  return [CV.width / 2 + x * f / z, CV.height / 2 - y * f / z, z];
+}
+
+/* 页面约定 +yaw=右转、+pitch=前倾；模型旋转是它们的逆 */
+function rotModel(p, yawDeg, pitchDeg) {
+  const y = -yawDeg * Math.PI / 180;
+  const pt = -pitchDeg * Math.PI / 180;
+  const cy = Math.cos(y), sy = Math.sin(y);
+  const x1 = p[0] * cy - p[1] * sy;
+  const y1 = p[0] * sy + p[1] * cy;
+  const z1 = p[2];
+  const cp = Math.cos(pt), sp = Math.sin(pt);
+  return [x1, y1 * cp - z1 * sp, y1 * sp + z1 * cp];
+}
+
+function poly(pts, fill, stroke) {
+  CX.beginPath();
+  CX.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length; i++) CX.lineTo(pts[i][0], pts[i][1]);
+  CX.closePath();
+  if (fill) { CX.fillStyle = fill; CX.fill(); }
+  if (stroke) { CX.strokeStyle = stroke; CX.lineWidth = 1; CX.stroke(); }
+}
+
+function drawAttitude(d) {
+  const W = CV.width, H = CV.height;
+  const g = CX.createRadialGradient(W * 0.5, H * 0.32, 20, W * 0.5, H * 0.65,
+                                    Math.max(W, H) * 0.75);
+  g.addColorStop(0, "#243044");
+  g.addColorStop(1, "#0c121c");
+  CX.fillStyle = g;
+  CX.fillRect(0, 0, W, H);
+
+  /* 地面罗盘环：不跟随机身转，机身的相对朝向右转时，机头箭头会偏离 N */
+  const ringAt = (a, r) => project([Math.sin(a) * r, Math.cos(a) * r, -0.75]);
+  for (const [r, alpha] of [[2.3, 0.26], [1.45, 0.10]]) {
+    CX.beginPath();
+    for (let i = 0; i <= 64; i++) {
+      const q = ringAt(i / 64 * Math.PI * 2, r);
+      if (i === 0) CX.moveTo(q[0], q[1]); else CX.lineTo(q[0], q[1]);
+    }
+    CX.strokeStyle = "rgba(255,255,255," + alpha + ")";
+    CX.lineWidth = 1;
+    CX.stroke();
+  }
+  for (let i = 0; i < 8; i++) {
+    const a = i / 8 * Math.PI * 2;
+    const p1 = ringAt(a, 2.3), p2 = ringAt(a, i % 2 ? 2.44 : 2.55);
+    CX.beginPath();
+    CX.moveTo(p1[0], p1[1]);
+    CX.lineTo(p2[0], p2[1]);
+    CX.strokeStyle = "rgba(255,255,255,0.34)";
+    CX.stroke();
+  }
+  const n = project([0, 2.72, -0.75]);
+  CX.fillStyle = "#9fb3c8";
+  CX.font = "600 13px -apple-system, 'PingFang SC', sans-serif";
+  CX.textAlign = "center";
+  CX.fillText("N", n[0], n[1]);
+
+  const yaw = d && d.valid && Number.isFinite(Number(d.yaw_deg)) ? Number(d.yaw_deg) : 0;
+  const pitch = d && d.valid && Number.isFinite(Number(d.pitch_deg)) ? Number(d.pitch_deg) : 0;
+  const M = (p) => project(rotModel([p[0], p[1], p[2] + 0.55], yaw, pitch));
+
+  /* 机身盒子：6 个面按视深从远到近画（画家算法） */
+  const box = [
+    [-1.05, -0.66, -0.13], [1.05, -0.66, -0.13],
+    [1.05, 0.66, -0.13], [-1.05, 0.66, -0.13],
+    [-1.05, -0.66, 0.13], [1.05, -0.66, 0.13],
+    [1.05, 0.66, 0.13], [-1.05, 0.66, 0.13],
+  ].map(M);
+  const faces = [
+    { v: [4, 5, 6, 7], c: "#5a6678" }, /* 顶面 */
+    { v: [0, 1, 2, 3], c: "#121821" }, /* 底面 */
+    { v: [0, 1, 5, 4], c: "#222b37" }, /* 前 */
+    { v: [1, 2, 6, 5], c: "#2c3644" }, /* 右 */
+    { v: [2, 3, 7, 6], c: "#1a2230" }, /* 后 */
+    { v: [3, 0, 4, 7], c: "#33404f" }, /* 左 */
+  ].map(f => ({
+    ...f,
+    d: f.v.reduce((s, k) => s + box[k][2], 0) / 4,
+    pts: f.v.map(k => box[k]),
+  })).sort((a, b) => b.d - a.d);
+  for (const f of faces) poly(f.pts, f.c, "rgba(255,255,255,0.07)");
+
+  /* 顶面小屏与机头箭头 */
+  const scr = [[-0.64, -0.36, 0.14], [0.64, -0.36, 0.14],
+               [0.64, 0.36, 0.14], [-0.64, 0.36, 0.14]].map(M);
+  poly(scr, "#081018", "#2b3b4d");
+  CX.beginPath();
+  const h1 = M([0, -0.24, 0.145]), h2 = M([0, 0.24, 0.145]);
+  CX.moveTo(h1[0], h1[1]);
+  CX.lineTo(h2[0], h2[1]);
+  CX.strokeStyle = "#4ade80";
+  CX.lineWidth = 3;
+  CX.stroke();
+
+  CX.beginPath();
+  const a1 = M([0, 0.5, 0.145]), a2 = M([0, 0.95, 0.145]);
+  CX.moveTo(a1[0], a1[1]);
+  CX.lineTo(a2[0], a2[1]);
+  const ah1 = M([-0.13, 0.8, 0.145]), ah2 = M([0.13, 0.8, 0.145]);
+  CX.moveTo(ah1[0], ah1[1]);
+  CX.lineTo(a2[0], a2[1]);
+  CX.lineTo(ah2[0], ah2[1]);
+  CX.strokeStyle = "#34d399";
+  CX.lineWidth = 2;
+  CX.stroke();
+
+  CX.textAlign = "left";
+  CX.fillStyle = "rgba(255,255,255,0.42)";
+  CX.font = "11px -apple-system, 'PingFang SC', sans-serif";
+  const srcLabel = d && d.source === "mpu6050"
+    ? (d.mag_fusion ? "MPU6050 + 磁力计" : "MPU6050")
+    : d && d.source === "qmc5883p" ? "QMC5883P" : "姿态";
+  CX.fillText(srcLabel + " · 2-DOF（航向 + 俯仰）", 12, H - 12);
+}
+
+function fmtVec(v, digits) {
+  if (!v || v.length < 3) return "-";
+  return v.map(x => Number(x).toFixed(digits)).join(" / ");
+}
+
+function applyAtt(d) {
+  const stateEl = $("attState");
+  let text, cls;
+  if (!d.sensor_ok) { text = "未检测到姿态传感器"; cls = "tag err"; }
+  else if (d.calibrating) { text = "校准中"; cls = "tag warn"; }
+  else if (d.valid) { text = "姿态就绪"; cls = "tag ok"; }
+  else { text = "等待数据"; cls = "tag warn"; }
+  stateEl.textContent = text;
+  stateEl.className = cls;
+
+  const src = d.source || "none";
+  const isMpu = src === "mpu6050";
+  const isQmc = src === "qmc5883p";
+  $("attSource").textContent = isMpu ? (d.mag_fusion ? "MPU6050 + 磁力计" : "MPU6050")
+                            : isQmc ? "QMC5883P" : "-";
+  $("mpuRows").style.display = isMpu ? "" : "none";
+  $("qmcRows").style.display = isQmc ? "" : "none";
+  $("attMagRow").style.display = (isMpu && d.mag_fusion) ? "" : "none";
+  if (isMpu && d.mag_fusion) {
+    $("attMagAssist").textContent = Number(d.mag_norm).toFixed(0) + " mG";
+  }
+
+  $("attYaw").textContent = d.valid ? Number(d.yaw_deg).toFixed(1) + "°" : "-";
+  $("attPitch").textContent = d.valid ? Number(d.pitch_deg).toFixed(1) + "°" : "-";
+  $("attAge").textContent = d.age_ms > 0 ? d.age_ms + " ms" : "-";
+
+  if (isMpu) {
+    $("attGyro").textContent = fmtVec(d.gyro, 1) + " dps";
+    $("attAccel").textContent = fmtVec(d.accel, 2) + " g";
+    $("attBias").textContent = fmtVec(d.gyro_bias, 2) + " dps";
+    $("attTemp").textContent = Number(d.temp_c).toFixed(1) + " °C";
+    $("attHint").textContent = "MPU6050 六轴：pitch 由重力参考，稳定不漂；" +
+      "yaw 是陀螺积分的相对角度，时间长了会慢慢漂。" +
+      (d.mag_fusion ? "磁力计正在以很小权重修正 yaw，漂移会被慢慢拉回；" +
+        "磁场被干扰时自动暂停修正。"
+                    : "未检测到磁力计，yaw 只靠陀螺积分。") +
+      "校准期间车端两路自控舵机自动回中立位，C3 掉线或数据无效时也会回中。";
+  } else if (isQmc) {
+    $("attMag").textContent = fmtVec(d.mag, 0);
+    $("attMagNorm").textContent = Number(d.mag_norm).toFixed(0) + " mG";
+    $("attRef").textContent = fmtVec(d.ref, 2);
+    $("attHint").textContent = "QMC5883P 三轴磁力计：yaw 是绝对航向但怕磁干扰，" +
+      "pitch 由磁场向量间接解算；模块按芯片 X 向右、Y 向前、Z 向上水平安装。" +
+      "校准期间车端两路自控舵机自动回中立位。";
+  } else {
+    $("attHint").textContent = "未检测到姿态传感器。MPU6050 接 I2C（0x68/0x69），" +
+      "QMC5883P 接 I2C（0x2C），与 OLED 共用 GPIO6/7。";
+  }
+
+  const total = Number(d.calib_total_ms) || 3000;
+  const done = Number(d.calib_elapsed_ms) || 0;
+  let pct = 0;
+  if (d.calibrating) pct = Math.min(100, done / total * 100);
+  else if (d.valid) pct = 100;
+  $("attBar").style.width = pct + "%";
+  $("calibBtn").disabled = !!d.calibrating;
+  if (d.calibrating) {
+    $("calibHint").textContent = "保持静止，剩余 " +
+      ((total - done) / 1000).toFixed(1) + " 秒";
+  } else {
+    $("calibHint").textContent = "保持静止 3 秒";
+  }
+  drawAttitude(d);
+}
+
+async function loadAtt() {
+  if (document.hidden) return;
+  try {
+    const r = await fetch("/api/attitude", { cache: "no-store" });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    applyAtt(await r.json());
+  } catch (e) {
+    $("attState").textContent = "页面连不上设备";
+    $("attState").className = "tag err";
+  }
+}
+
+async function doCalib() {
+  const msg = $("calibMsg");
+  msg.className = "msg";
+  msg.textContent = "开始校准……";
+  try {
+    const r = await fetch("/api/calibrate", { method: "POST" });
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error || "校准失败");
+    msg.className = "msg ok";
+    msg.textContent = "校准中：保持静止 3 秒，车端舵机已回中立位。";
+    loadAtt();
+  } catch (e) {
+    msg.className = "msg err";
+    msg.textContent = e.message;
+  }
+}
+
+drawAttitude(null);
+loadAtt();
+setInterval(loadAtt, 200);
+
+loadInfo();
+setInterval(loadInfo, 3000);
+</script>
+</body>
+</html>

@@ -63,9 +63,15 @@ ctest --test-dir tests/native/build --output-on-failure
   httpd 只改配置数据、不碰执行器句柄；执行器在模拟与 LEDC 之间的切换也在这里做
   （`servo_act_select`），这样 LEDC 的初始化与寄存器写全落在单任务上下文，不用加锁。
 - **自控舵机 J10/J11（GPIO2/48）独立于策略链**：`app_main` 在最早期就把两个脚
-  钉低，配置加载后调 `servo_ledc_auto_init()` 出 50Hz 中位 1500µs（CHANNEL_4/5、
-  同 TIMER_1，避开相机 XCLK 的 TIMER_0/CH0）；将来 MPU6050 逻辑只用
-  `servo_ledc_auto_set_us()`，不要塞进 strategy/servo_act 的 ops 接口。
+  钉低；采样任务里 `servo_auto_step()` 按配置算目标（`servo_auto_neutral_us` 中立位、
+  `servo_auto_invert` 输出反转），执行器按 `servo_auto_sim` 在模拟模型与 LEDC 之间
+  二选一（惰性初始化、切换与寄存器写都在采样任务上下文；CHANNEL_4/5、同 TIMER_1，
+  避开相机 XCLK 的 TIMER_0/CH0）。目标值来自 C3 经 WS 上行的 IMU 帧
+  （`telem_frame.h` 的 `telem_imu_view_t`，httpd 写、采样任务读，`s_imu_mux` 临界区）：
+  左右旋转 → GPIO2，前后倾斜 → GPIO48，±30° 映射中立位 ±400µs（`wheel_config.h`）。
+  没有有效帧、校准中或超过 1s 未收到帧时回中立位。状态走独立采集器
+  `TELEM_TYPE_SERVO_AUTO`，块渲染在 `strategy_render`。IMU 逻辑只改这一路的目标值，
+  不要塞进 strategy/servo_act 的 ops 接口。
 - **遥控捕获（rc_capture）同理**：GPIO 配置与中断挂载在采样任务里惰性做
   （`rc_capture_select`），httpd 只改 `rc_sim` / `rc_sim_us` 这两个配置项。
 - **相机句柄只在 `cam_publish_task` 里碰**：`esp_camera_init/deinit/fb_get/fb_return`

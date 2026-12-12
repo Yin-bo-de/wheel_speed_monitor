@@ -23,7 +23,9 @@ set(COMMON_INC_DIRS
     ${NATIVE_COMMON}/include                       # esp_err.h shim
     ${NATIVE_COMMON}                               # unity_runner.h
     ${CMAKE_CURRENT_SOURCE_DIR}/../../../shared_components/telem_frame/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../main
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../components/oled_cfg/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../components/oled_ui/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../components/attitude/include
 )
 
 function(add_native_test name)
@@ -37,6 +39,10 @@ endfunction()
 enable_testing()
 
 add_native_test(telem_frame ${TELEM_FRAME_SRCS})
-add_native_test(speed_calc ${CMAKE_CURRENT_SOURCE_DIR}/../../main/speed_calc.c)
-add_native_test(ui_render ${CMAKE_CURRENT_SOURCE_DIR}/../../main/ui_render.c)
-add_native_test(dev_cfg ${CMAKE_CURRENT_SOURCE_DIR}/../../main/dev_cfg.c)
+add_native_test(speed_calc ${CMAKE_CURRENT_SOURCE_DIR}/../../components/oled_ui/speed_calc.c)
+add_native_test(ui_render ${CMAKE_CURRENT_SOURCE_DIR}/../../components/oled_ui/ui_render.c)
+add_native_test(dev_cfg ${CMAKE_CURRENT_SOURCE_DIR}/../../components/oled_cfg/dev_cfg.c)
+add_native_test(attitude ${CMAKE_CURRENT_SOURCE_DIR}/../../components/attitude/attitude.c)
+target_link_libraries(attitude PRIVATE m)
+add_native_test(imu_fusion ${CMAKE_CURRENT_SOURCE_DIR}/../../components/attitude/imu_fusion.c)
+target_link_libraries(imu_fusion PRIVATE m)

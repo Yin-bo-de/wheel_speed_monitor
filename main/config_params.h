@@ -12,6 +12,8 @@
  * 闸门开关；
  * v8（128B）在尾部追加每轮传感器齿轮比 gear_ratio[4]（传感器轴转速÷轮速，
  * 门桥/齿轮减速比折算到轮侧）；
+ * v9（136B）在尾部追加两路自控舵机（J10/J11）的模拟开关、输出反转位图与
+ * 中立位脉宽；
  * 解包按首字节版本号分派——旧 blob 仍可解，缺失字段取默认值（v2 还要按旧
  * 语义换算，见 cfg_params_unpack），上层解出后回写最新版，升级不丢用户已设的配置。
  */
@@ -46,6 +48,12 @@ extern "C" {
 /* 舵机脉宽：标准角度舵机的常见量程，两端各留余量 */
 #define CFG_SERVO_US_MIN 500
 #define CFG_SERVO_US_MAX 2500
+
+/* 自控舵机（J10/J11，GPIO2/48）：只有中立位一个落点，量程收窄到页面进度条的
+ * 1000–2000µs，避免微调时把舵机顶到行程端点堵转。 */
+#define CFG_SERVO_AUTO_COUNT 2
+#define CFG_SERVO_AUTO_US_MIN 1000
+#define CFG_SERVO_AUTO_US_MAX 2000
 
 #define CFG_SERVO_MODE_MANUAL 0
 #define CFG_SERVO_MODE_AUTO 1
@@ -106,10 +114,14 @@ extern "C" {
  *   v7 段 96..111：lock_max_speed_rpm(float) + lock_max_delta_rpm(float)
  *               + lock_sync_stable_ms(u32) + manual_gate_enable(1B) + 保留(3B)
  *   v8 段 112..127：gear_ratio[4](float×4)
+ *   v9 段 128..135：servo_auto_sim(1B) + servo_auto_invert(1B 位图) + 保留(2B)
+ *               + servo_auto_neutral_us(u16×2)
  * v2 段（32..71）与 v3 段是同义不同形：v2 用共享的 min/center/max + invert
  * 位图描述脉宽，v3 换成每通道两档，因此长 4 字节、其余字段偏移整体后移。 */
-#define CFG_PARAMS_BLOB_VERSION 8
-#define CFG_PARAMS_BLOB_SIZE 128
+#define CFG_PARAMS_BLOB_VERSION 9
+#define CFG_PARAMS_BLOB_SIZE 136
+#define CFG_PARAMS_BLOB_VERSION_8 8
+#define CFG_PARAMS_BLOB_SIZE_V8 128
 #define CFG_PARAMS_BLOB_VERSION_7 7
 #define CFG_PARAMS_BLOB_SIZE_V7 112
 #define CFG_PARAMS_BLOB_VERSION_1 1
@@ -179,14 +191,21 @@ typedef struct {
     /* 传感器轴转速 ÷ 轮速。前轮磁铁在半轴侧、门桥齿轮之前时填减速比
      * （本车前桥 2:1），RPM 按 magnets×gear_ratio 折算到轮侧。 */
     float gear_ratio[CFG_WHEEL_COUNT];
+
+    /* ---- v9：两路自控舵机（J10/J11，GPIO2/48）----
+     * 这两路不接差速策略链，输出只有一个落点：中立位（可选反转）。将来
+     * MPU6050 姿态控制只改这里的输出值，不引入新的配置形状。 */
+    bool servo_auto_sim; /* true=模拟舵机模型；false=LEDC 驱动真实舵机 */
+    bool servo_auto_invert[CFG_SERVO_AUTO_COUNT]; /* 输出脉宽反转（量程镜像） */
+    uint32_t servo_auto_neutral_us[CFG_SERVO_AUTO_COUNT]; /* 中立位 1000..2000µs */
 } cfg_params_t;
 
 void cfg_params_default(cfg_params_t *cfg);
 
 /* 校验单字段；字段名与 JSON 命令一致（magnets、diam、alpha、en、sim、
  * sim_rpm、debounce、gear_ratio，以及 v2 的舵机与锁定策略各字段、
- * v6 的 slip_confirm_ms，以及 v7 的 lock_max_speed_rpm / lock_max_delta_rpm /
- * lock_sync_stable_ms，见上表）。
+ * v6 的 slip_confirm_ms，v7 的 lock_max_speed_rpm / lock_max_delta_rpm /
+ * lock_sync_stable_ms，v9 的 servo_auto_neutral_us，见上表）。
  * 未知字段返回 ESP_OK（命令层忽略）。
  * 跨字段约束（min<center<max、hold_max>=hold）随任一相关字段被写时一并检查，
  * 前端整组提交即保持一致。 */

@@ -196,6 +196,26 @@ static void test_period_expires_after_stop(void)
     TEST_ASSERT_EQUAL_UINT32(0, sim_source_period_us(&sim, 0));
 }
 
+/* 11. 分数周期目标不抖动：405 RPM → 148148µs，不是 50ms 窗口的整数分频。
+ * 旧实现把脉冲对齐到窗口末尾，间隔在 50000/100000 等粗值之间来回跳；
+ * 精确时刻实现必须始终给出目标周期（±1%）。 */
+static void test_period_steady_for_fractional_rpm(void)
+{
+    fresh();
+    sim_source_set_target_rpm(&sim, 0, 405.0f);
+    uint32_t seen = 0;
+    for (int i = 0; i < 1200; i++) { /* 60s */
+        sim_source_step(&sim, 50);
+        uint32_t p = sim_source_period_us(&sim, 0);
+        if (p == 0) {
+            continue;
+        }
+        TEST_ASSERT_UINT_WITHIN(1481u, 148148u, p); /* ±1% */
+        seen++;
+    }
+    TEST_ASSERT_TRUE(seen > 100u);
+}
+
 NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_low_rpm_accumulates_across_windows, "test_low_rpm_accumulates_across_windows", __LINE__);
     UnityDefaultTestRun(test_integer_pulse_per_window, "test_integer_pulse_per_window", __LINE__);
@@ -207,4 +227,5 @@ NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_period_reflects_cross_window_span, "test_period_reflects_cross_window_span", __LINE__);
     UnityDefaultTestRun(test_period_high_speed, "test_period_high_speed", __LINE__);
     UnityDefaultTestRun(test_period_expires_after_stop, "test_period_expires_after_stop", __LINE__);
+    UnityDefaultTestRun(test_period_steady_for_fractional_rpm, "test_period_steady_for_fractional_rpm", __LINE__);
 )

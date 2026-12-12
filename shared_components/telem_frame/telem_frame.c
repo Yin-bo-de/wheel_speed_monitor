@@ -354,6 +354,74 @@ static void parse_servo_block(const char *blk, const char *blk_end,
     out->has_servo_cmd = true;
 }
 
+/* ---- 二期：C3 → 车端 IMU 姿态帧 ----
+ * 字段由 C3 的 attitude_link 序列化，见 telem_frame.h 的符号约定。 */
+bool telem_imu_parse(const char *json, size_t len, telem_imu_view_t *out)
+{
+    if (json == NULL || out == NULL) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+
+    const char *end = json + len;
+    char type[16];
+    const char *v = find_key(json, end, "type");
+    if (v != NULL) {
+        if (!get_string(v, end, type, sizeof(type)) ||
+            strcmp(type, TELEM_FRAME_TYPE_IMU) != 0) {
+            return false;
+        }
+    }
+
+    double ver;
+    v = find_key(json, end, "ver");
+    if (v != NULL && get_number(v, &ver) && ver > (double)TELEM_IMU_CONTRACT_VER) {
+        return false; /* 新版本帧结构未知，宁可丢弃也不误驱动舵机 */
+    }
+
+    bool got_yaw = false;
+    bool got_pitch = false;
+    double d;
+    v = find_key(json, end, "yaw");
+    if (v != NULL && get_number(v, &d)) {
+        out->yaw_deg = (float)d;
+        got_yaw = true;
+    }
+    v = find_key(json, end, "pitch");
+    if (v != NULL && get_number(v, &d)) {
+        out->pitch_deg = (float)d;
+        got_pitch = true;
+    }
+    v = find_key(json, end, "t");
+    if (v != NULL && get_number(v, &d)) {
+        out->t_ms = (uint32_t)d;
+    }
+    bool b;
+    v = find_key(json, end, "valid");
+    if (v != NULL && get_bool(v, &b)) {
+        out->valid = b;
+    }
+    v = find_key(json, end, "calibrating");
+    if (v != NULL && get_bool(v, &b)) {
+        out->calibrating = b;
+    }
+
+    const char *arr = find_key(json, end, "mag");
+    arr_walk_t w;
+    if (arr_walk_init(&w, arr, end)) {
+        const char *el, *el_end;
+        int i = 0;
+        while (i < 3 && arr_walk_next(&w, &el, &el_end)) {
+            if (get_number(el, &d)) {
+                out->mag[i] = (float)d;
+            }
+            i++;
+        }
+        out->has_mag = (i == 3);
+    }
+    return got_yaw && got_pitch;
+}
+
 bool telem_frame_parse(const char *json, size_t len, telem_frame_view_t *out)
 {
     if (json == NULL || out == NULL) {
