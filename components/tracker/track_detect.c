@@ -903,6 +903,46 @@ static void refine_local(const struct track_ctx_s *ctx, const uint8_t *rgb565, t
     /* 尺度再走两轮：跟踪态里对比度常把框缩到 0.8 倍，一轮只够拉回 1.15 倍。 */
     search_scale(ctx, rgb565, cand, true);
     search_scale(ctx, rgb565, cand, true);
+
+    /* 细化不能越过配置的框尺寸范围：粗扫最小只到 min_box_px，细化却能把框
+     * 缩到 7px（真机日志），此时 24×24 模板是从 7px 上采样出来的，颜色直方图
+     * 也只剩背景，锁不住。按宽高比一起夹回 [min,max]，保持中心不动。 */
+    const int w_old = cand->bw;
+    const int h_old = cand->bh;
+    if (w_old > 0 && h_old > 0) {
+        int limit = w_old;
+        if (w_old < (int)ctx->cfg.min_box_px) {
+            limit = (int)ctx->cfg.min_box_px;
+        } else if (w_old > (int)ctx->cfg.max_box_px) {
+            limit = (int)ctx->cfg.max_box_px;
+        }
+        if (limit != w_old) {
+            int h = (int)((float)h_old * (float)limit / (float)w_old + 0.5f);
+            if (h < 2) {
+                h = 2;
+            }
+            if (h > (int)ctx->frame_h) {
+                h = (int)ctx->frame_h;
+            }
+            const int ncx = (int)cand->x + w_old / 2;
+            const int ncy = (int)cand->y + h_old / 2;
+            cand->x = (int16_t)(ncx - limit / 2);
+            cand->y = (int16_t)(ncy - h / 2);
+            if (cand->x < 0) {
+                cand->x = 0;
+            } else if (cand->x > (int)ctx->frame_w - limit) {
+                cand->x = (int16_t)((int)ctx->frame_w - limit);
+            }
+            if (cand->y < 0) {
+                cand->y = 0;
+            } else if (cand->y > (int)ctx->frame_h - h) {
+                cand->y = (int16_t)((int)ctx->frame_h - h);
+            }
+            cand->bw = (int16_t)limit;
+            cand->bh = (int16_t)h;
+        }
+    }
+
     /* 廉价采样差半个像素，用精确版再收一次口。 */
     cand->ncc = cand_ncc(ctx, rgb565, cand->x, cand->y, cand->bw, cand->bh);
     search_pos(ctx, rgb565, cand, 1, 1, false);

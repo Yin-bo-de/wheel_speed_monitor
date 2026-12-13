@@ -506,6 +506,40 @@ static void test_frame_budget(void)
     fixture_free(&f);
 }
 
+/* 11. 静止目标的框尺寸不应逐帧缩水（尺度搜索的棘轮：每帧都"更小一点"更好） */
+static void test_static_target_scale_stable(void)
+{
+    const int sizes[2] = { 48, 20 };
+    for (int k = 0; k < 2; k++) {
+        fixture_t f;
+        fixture_init(&f);
+        TEST_ASSERT_EQUAL_INT(ESP_OK, track_set_ref(f.ctx, &f.ref));
+
+        uint32_t now = 1000;
+        track_result_t res;
+        fill_bg();
+        draw_target(100, 60, sizes[k], sizes[k]);
+        for (uint32_t i = 0; i < 3; i++) {
+            process(&f, i, now, &res);
+            now += 33;
+        }
+        TEST_ASSERT_EQUAL_INT(TRACK_STATE_TRACK, res.state);
+        const float w0 = res.w;
+        const float h0 = res.h;
+
+        for (uint32_t i = 0; i < 40; i++) {
+            process(&f, 10 + i, now, &res);
+            now += 33;
+            TEST_ASSERT_EQUAL_INT(TRACK_STATE_TRACK, res.state);
+        }
+        printf("static scale %dpx: %.1fx%.1f -> %.1fx%.1f\n",
+               sizes[k], w0, h0, res.w, res.h);
+        TEST_ASSERT_FLOAT_WITHIN(6.0f, w0, res.w);
+        TEST_ASSERT_FLOAT_WITHIN(6.0f, h0, res.h);
+        fixture_free(&f);
+    }
+}
+
 NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_idle_without_ref, "test_idle_without_ref", __LINE__);
     UnityDefaultTestRun(test_search_then_lock, "test_search_then_lock", __LINE__);
@@ -516,5 +550,6 @@ NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_reacquire_within_grace, "test_reacquire_within_grace", __LINE__);
     UnityDefaultTestRun(test_set_and_clear_ref, "test_set_and_clear_ref", __LINE__);
     UnityDefaultTestRun(test_ctx_and_args, "test_ctx_and_args", __LINE__);
+    UnityDefaultTestRun(test_static_target_scale_stable, "test_static_target_scale_stable", __LINE__);
     UnityDefaultTestRun(test_frame_budget, "test_frame_budget", __LINE__);
 )
