@@ -550,12 +550,13 @@
       <div><label>score 门槛(0.1–0.9)</label><input id="track-score-thr" type="number" min="0.1" max="0.9" step="0.01" value="0.35"></div>
       <div><label>NCC 门槛(0.1–0.95)</label><input id="track-ncc-thr" type="number" min="0.1" max="0.95" step="0.01" value="0.55"></div>
       <div><label>直方图门槛(0.05–0.95)</label><input id="track-hist-thr" type="number" min="0.05" max="0.95" step="0.01" value="0.4"></div>
-      <div><label>跟踪帧率分频(1–8)</label><input id="track-stream-div" type="number" min="1" max="8" step="1" value="2"></div>
+      <div><label>预览编码分频(1–8)</label><input id="track-stream-div" type="number" min="1" max="8" step="1" value="1"></div>
     </div>
     <div style="margin-top:8px"><button id="track-apply">应用物体跟随配置</button></div>
     <p class="hint">来源选「物体跟随」后，云台跟着被跟踪物体的画面偏差转；参考图没上传或跟踪没启动时，
       云台不会跟着物体动（先看物体跟随页的状态）。score / NCC 门槛调高更不容易误锁，
-      调低更容易跟上但会锁错。帧率分频是每隔几帧做一次跟踪，值越大越省 CPU、框越卡。</p>
+      调低更容易跟上但会锁错。预览编码分频是每隔几帧编码发布一次预览：1 = 每帧都发（最流畅），
+      值越大越省 CPU、预览越卡；检测始终每帧都做。</p>
   </div>
 
   <div class="card" style="margin-top:12px" id="ota-card">
@@ -2065,7 +2066,7 @@ function trkEchoCfg(f, t) {
   echoNum($("track-score-thr"), pick("track_score_thr") ?? 0.35);
   echoNum($("track-ncc-thr"), pick("track_ncc_thr") ?? 0.55);
   echoNum($("track-hist-thr"), pick("track_hist_thr") ?? 0.4);
-  echoNum($("track-stream-div"), pick("track_stream_div") ?? 2);
+  echoNum($("track-stream-div"), pick("track_stream_div") ?? 1);
 }
 
 function applyTrackCfg() {

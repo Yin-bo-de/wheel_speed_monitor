@@ -6,8 +6,9 @@
  *      （追踪档的分辨率由 bench_cam 强制成 QVGA，退出后自动还原。）
  *   2. 取云台接管（跟随来源切到物体跟随时，track_ctl 从当前舵机角度起算）。
  *   3. 落参考图交接（ctx 随帧尺寸创建，参考图可能先于 ctx 到）。
- *   4. acquire 一帧 RGB565 → track_process → 每 track_stream_div 帧画框并编码发布
- *      → track_ctl_update → release。
+ *   4. acquire 一帧 RGB565 → track_process → 把检测框交给 bench_cam → track_ctl_update
+ *      → release。预览的画框/编码/发布都在 cam_publish_task 里做，不在本任务：
+ *      检测和编码各占一个核并行，预览帧率不再被全图搜索的耗时拖住。
  *   acquire 的各种失败（待机、OTA 挂起、档位切换）都只是"这一轮没帧"，继续循环。
  */
 #include <stdio.h>
@@ -34,8 +35,6 @@ static const char *TAG = "benchtrack";
 #define TRACK_ACQUIRE_WAIT_MS 200
 /* 不在追踪档时的轮询节奏：只用来发现配置/参考图变化，不必更快 */
 #define TRACK_IDLE_POLL_MS 100
-/* 预览绿框线宽（像素） */
-#define TRACK_BOX_LINE_PX 2
 /* 参考图缩略图固定画质：96×96 以内的图不需要跟着相机 quality 走 */
 #define TRACK_REF_THUMB_QUALITY 80
 /* 跟踪态门限沿用 tracker 默认的放宽比例（0.30→0.20 / 0.55→0.40）：
@@ -43,6 +42,8 @@ static const char *TAG = "benchtrack";
 #define TRACK_SCORE_THR_TRACK_RATIO (0.20f / 0.30f)
 #define TRACK_NCC_THR_TRACK_RATIO (0.40f / 0.55f)
 #define TRACK_HIST_THR_TRACK_RATIO (0.45f / 0.60f)
+/* 5 秒统计窗口：proc 是 track_process 的耗时，enc 由发布任务上报。 */
+#define TRACK_STAT_WINDOW_MS 5000u
 
 /* ---- 跨任务共享状态（全部在 s_mux 临界区内读写） ---- */
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -79,8 +80,6 @@ static uint32_t now_ms(void)
 /* track 任务每轮读一次配置；拿不到锁就沿用上一份，不为它卡住取帧。 */
 typedef struct {
     uint8_t auto_src;
-    uint8_t stream_div;
-    uint32_t cam_quality;
     float fov, kp, kd, max_rate, deadband, score_thr, ncc_thr, hist_thr;
 } track_cfg_snap_t;
 
@@ -93,8 +92,6 @@ static void cfg_snapshot(track_cfg_snap_t *out)
         return;
     }
     out->auto_src = s_cfg->auto_src;
-    out->stream_div = s_cfg->track_stream_div;
-    out->cam_quality = s_cfg->cam_quality;
     out->fov = s_cfg->track_fov_deg;
     out->kp = s_cfg->track_kp;
     out->kd = s_cfg->track_kd;
@@ -130,27 +127,6 @@ static void ctl_cfg_build(const track_cfg_snap_t *c, track_ctl_cfg_t *out)
      * 本身就是积分器状态、每拍都被夹在这个范围内，所以不存在"藏在限幅
      * 后面的积分"需要额外泄放。 */
     out->max_angle_deg = WHEEL_SERVO_AUTO_MAX_DEG;
-}
-
-/* 相机 quality 4..63（值小画质高）→ jpge 1..100（值大画质高）。与 bench_cam 的
- * soft_jpg_quality 同一换算，但封顶 85：软件编码的预览帧没必要近无损，q=6 换算
- * 出来是 97，实测 320×240 要 40KB、编码耗时也高，既拖慢发送又白占带宽。 */
-#define TRACK_JPG_QUALITY_MAX 85
-
-static uint8_t jpg_quality(uint32_t user_q)
-{
-    if (user_q < CFG_CAM_QUALITY_MIN) {
-        user_q = CFG_CAM_QUALITY_MIN;
-    }
-    if (user_q > CFG_CAM_QUALITY_MAX) {
-        user_q = CFG_CAM_QUALITY_MAX;
-    }
-    uint32_t q = 100u - ((user_q - CFG_CAM_QUALITY_MIN) * 99u) /
-                          (CFG_CAM_QUALITY_MAX - CFG_CAM_QUALITY_MIN);
-    if (q > TRACK_JPG_QUALITY_MAX) {
-        q = TRACK_JPG_QUALITY_MAX;
-    }
-    return (uint8_t)q;
 }
 
 /* ---- 状态快照 ---- */
@@ -370,58 +346,6 @@ bool bench_track_ref_jpeg(const uint8_t **jpg, size_t *len)
     return true;
 }
 
-/* ---- 画框 ---- */
-
-static inline void put_green(uint8_t *p)
-{
-    /* RGB565 小端 0x07E0：低字节在前 */
-    p[0] = 0xE0;
-    p[1] = 0x07;
-}
-
-/* 在原始帧上原地画绿框（线宽 2px），按 res 的中心与尺寸，四边夹到画面内。 */
-static void draw_box(uint8_t *rgb565, uint16_t fw, uint16_t fh, const track_result_t *res)
-{
-    int x0 = (int)(res->cx - res->w * 0.5f);
-    int y0 = (int)(res->cy - res->h * 0.5f);
-    int x1 = x0 + (int)res->w;
-    int y1 = y0 + (int)res->h;
-    if (x0 < 0) {
-        x0 = 0;
-    }
-    if (y0 < 0) {
-        y0 = 0;
-    }
-    if (x1 > (int)fw - 1) {
-        x1 = (int)fw - 1;
-    }
-    if (y1 > (int)fh - 1) {
-        y1 = (int)fh - 1;
-    }
-    if (x1 <= x0 || y1 <= y0) {
-        return;
-    }
-
-    const size_t stride = (size_t)fw * 2u;
-    for (int t = 0; t < TRACK_BOX_LINE_PX; t++) {
-        int top = y0 + t;
-        int bottom = y1 - t;
-        int left = x0 + t;
-        int right = x1 - t;
-        if (top > bottom || left > right) {
-            break;
-        }
-        for (int x = left; x <= right; x++) {
-            put_green(rgb565 + (size_t)top * stride + (size_t)x * 2u);
-            put_green(rgb565 + (size_t)bottom * stride + (size_t)x * 2u);
-        }
-        for (int y = top + 1; y < bottom; y++) {
-            put_green(rgb565 + (size_t)y * stride + (size_t)left * 2u);
-            put_green(rgb565 + (size_t)y * stride + (size_t)right * 2u);
-        }
-    }
-}
-
 /* ---- ctx ---- */
 
 /* 帧尺寸变了就按新尺寸重开 ctx：内存放 PSRAM（320×240 约 84KB），
@@ -473,13 +397,18 @@ static void track_task(void *arg)
     track_cfg_snap_t cs;
     memset(&cs, 0, sizeof(cs));
     cs.auto_src = CFG_AUTO_SRC_IMU;
-    cs.stream_div = 1; /* 配置还没读到时的兜底：不丢帧 */
-    cs.cam_quality = 12;
 
-    uint32_t div_n = 0;
     uint32_t fps_frames = 0;
     uint32_t fps_t0 = now_ms();
     float fps = 0.0f;
+    /* 5 秒统计窗口：proc 耗时和循环帧率是判断"卡在哪"的直接证据。 */
+    uint32_t stat_t0 = fps_t0;
+    uint32_t stat_frames = 0;
+    uint32_t stat_proc_sum = 0;
+    uint32_t stat_proc_max = 0;
+    /* 状态切换单独打一行：锁上/丢失的瞬间带着分数，调门限和查丢失原因
+     * 都靠它（5 秒日志只看得到窗口末尾的瞬时值）。 */
+    track_state_t prev_state = TRACK_STATE_IDLE;
 
     for (;;) {
         cfg_snapshot(&cs);
@@ -524,9 +453,17 @@ static void track_task(void *arg)
             bench_cam_set_track_mode(want);
         }
         if (!want) {
+            /* 退出跟随时把发布任务手里的框一起清掉，避免最后一帧的框一直
+             * 留在预览上。 */
+            bench_cam_set_track_box(false, 0.0f, 0.0f, 0.0f, 0.0f);
+            prev_state = TRACK_STATE_IDLE;
             fps = 0.0f;
             fps_frames = 0;
             fps_t0 = now_ms();
+            stat_t0 = fps_t0;
+            stat_frames = 0;
+            stat_proc_sum = 0;
+            stat_proc_max = 0;
             vTaskDelay(pdMS_TO_TICKS(TRACK_IDLE_POLL_MS));
             continue;
         }
@@ -574,28 +511,21 @@ static void track_task(void *arg)
         }
         uint32_t proc_us = (uint32_t)(esp_timer_get_time() - t_proc);
 
-        /* 每 div 帧才编码一次带框预览：编码比检测贵，分频由配置给。
-         * 槽在 release 前由本任务独占，可以原地画框再编码。 */
-        uint32_t enc_us = 0;
-        uint32_t div = cs.stream_div != 0 ? cs.stream_div : 1;
-        if ((div_n++ % div) == 0) {
-            uint8_t *px = (uint8_t *)raw.data;
-            if (res.valid && res.w > 0.0f && res.h > 0.0f) {
-                draw_box(px, raw.w, raw.h, &res);
-            }
-            uint8_t *jpg = NULL;
-            size_t jpg_len = 0;
-            int64_t t_enc = esp_timer_get_time();
-            bool ok = fmt2jpg(px, (size_t)raw.w * (size_t)raw.h * 2u, raw.w, raw.h,
-                              PIXFORMAT_RGB565, jpg_quality(cs.cam_quality), &jpg, &jpg_len);
-            enc_us = (uint32_t)(esp_timer_get_time() - t_enc);
-            if (ok && jpg != NULL && jpg_len > 0) {
-                (void)bench_cam_publish_jpeg(jpg, jpg_len, raw.w, raw.h, raw.seq);
-                free(jpg);
-            } else {
-                status_set_err("预览编码失败");
-            }
+        /* 锁上/丢失的瞬间带分数打一行。没命中时 tracker 报的是「离门限最近」
+         * 的候选，三项里缺口最大的那项决定它差多远——照着调门限不是盲调。 */
+        if (res.state != prev_state) {
+            ESP_LOGI(TAG,
+                     "state %d -> %d: score=%.2f ncc=%.2f hist=%.2f box=%.0fx%.0f lost=%lu",
+                     (int)prev_state, (int)res.state, (double)res.score, (double)res.ncc,
+                     (double)res.hist, (double)res.w, (double)res.h,
+                     (unsigned long)res.lost_frames);
+            prev_state = res.state;
         }
+
+        /* 检测框交给发布任务：预览编码在 cam_publish_task 里做，和这边的检测
+         * 并行。本任务只读槽、不画框，检测拿到的永远是原始像素。 */
+        bool box = res.valid && res.w > 0.0f && res.h > 0.0f;
+        bench_cam_set_track_box(box, res.cx, res.cy, res.w, res.h);
 
         track_ctl_cfg_t ccfg;
         ctl_cfg_build(&cs, &ccfg);
@@ -611,9 +541,35 @@ static void track_task(void *arg)
             fps_frames = 0;
             fps_t0 = t;
         }
+
+        /* 5 秒一行：loop 是检测循环帧率，proc 是 track_process 单帧耗时，
+         * enc 是发布任务最近一次预览编码耗时，drops 是槽忙丢掉的采集帧。 */
+        stat_frames++;
+        stat_proc_sum += proc_us;
+        if (proc_us > stat_proc_max) {
+            stat_proc_max = proc_us;
+        }
+        if (t - stat_t0 >= TRACK_STAT_WINDOW_MS) {
+            uint32_t drops = bench_cam_raw_drops();
+            ESP_LOGI(TAG,
+                     "track 5s: loop=%.1ffps proc avg=%.1fms max=%.1fms enc=%.1fms "
+                     "state=%d score/ncc/hist=%.2f/%.2f/%.2f box=%.0fx%.0f drops=%lu",
+                     (float)stat_frames * 1000.0f / (float)(t - stat_t0),
+                     (double)stat_proc_sum / (double)stat_frames / 1000.0,
+                     (double)stat_proc_max / 1000.0,
+                     (double)bench_cam_track_encode_us() / 1000.0,
+                     (int)res.state, (double)res.score, (double)res.ncc, (double)res.hist,
+                     (double)res.w, (double)res.h, (unsigned long)drops);
+            stat_t0 = t;
+            stat_frames = 0;
+            stat_proc_sum = 0;
+            stat_proc_max = 0;
+        }
+
         /* 丢帧计数由 bench_cam 持有，这里只读出来随状态一起出去（渲染侧不直接
          * 碰相机模块；追踪档丢帧时页面和遥测都能看到）。 */
-        status_set_frame(&res, &out, fps, bench_cam_raw_drops(), proc_us, enc_us);
+        status_set_frame(&res, &out, fps, bench_cam_raw_drops(), proc_us,
+                         bench_cam_track_encode_us());
     }
 }
 

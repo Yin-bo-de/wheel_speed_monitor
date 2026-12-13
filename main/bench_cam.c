@@ -158,13 +158,33 @@ static uint32_t s_raw_drops;
 /* 槽还被 track 任务占着时不能释放内存，推迟到它 release 之后由发布任务回收。 */
 static bool s_raw_free_pending;
 static TaskHandle_t s_raw_wait_task;
+/* 追踪档预览编码：track 任务把检测框写进这几个字段，发布任务编码前画进帧。
+ * 归 s_lock。 */
+static bool s_track_box_valid;
+static float s_track_box_cx, s_track_box_cy, s_track_box_w, s_track_box_h;
+/* 最近一次预览编码耗时（微秒），tracker 遥测读。归 s_lock。 */
+static uint32_t s_track_enc_us;
+/* 预览编码分频（配置 track_stream_div）：每 N 帧编码一次。归 s_lock。 */
+static uint32_t s_track_enc_div = 1;
+static uint32_t s_track_enc_n;
+/* 追踪档预览固定缩到 1/2 再编码。真机实测 320×240 软件编码约 115ms，
+ * 而一个采集帧只有 125ms：全尺寸编码会把发布任务占满，检测再并行也追不上。
+ * 160×120 的编码耗时约 1/4，监看目标和绿框完全够用；快照仍按原始分辨率
+ * 无框编码，不受这个缩放影响。 */
+#define TRACK_PREVIEW_SCALE 2
+/* 缩放后的预览缓冲（320×240 → 160×120，RGB565 小端）。 */
+static uint8_t *s_prev_buf;
+static size_t s_prev_cap;
+/* 追踪档的编码暂存。QVGA q<=65 的 JPEG 远小于原始帧，但按原始帧大小分配
+ * 可以省掉 fmt2jpg() 每帧 128KB 的内部堆分配；只在发布任务里读写。 */
+static uint8_t *s_enc_buf;
+static size_t s_enc_cap;
 /* 追踪档的快照缓冲：发布任务自己用 fmt2jpg 编码的无框帧。/cam/snapshot 只读它，
  * 不依赖 track 任务往发布缓冲里塞的画框帧。归 s_lock。 */
 static uint8_t *s_snap_buf;
 static size_t s_snap_cap;
 static size_t s_snap_len;
 static bool s_snapshot_pending;
-static uint32_t s_frame_seq; /* 最近一次 bench_cam_publish_jpeg 带来的原始帧序号 */
 
 static uint32_t now_ms(void)
 {
@@ -251,6 +271,17 @@ static uint8_t soft_jpg_quality(uint32_t user_q)
     return (uint8_t)q;
 }
 
+/* 追踪档预览的软件编码封顶。320×240 的监看画面用不着近无损：q=65 已经能
+ * 看清目标和绿框，编码耗时约为 q=85 的一半、帧也小一半——追踪档的瓶颈
+ * 本来就是每帧的软件编码。快照仍用用户画质，不在这里压。 */
+#define TRACK_PREVIEW_QUALITY_MAX 65
+
+static uint8_t preview_jpg_quality(uint32_t user_q)
+{
+    uint8_t q = soft_jpg_quality(user_q);
+    return q > TRACK_PREVIEW_QUALITY_MAX ? TRACK_PREVIEW_QUALITY_MAX : q;
+}
+
 /* 发布缓冲 / 快照缓冲的容量。JPEG 档装传感器直出的码流，用 camera_drv_max_jpeg
  * 的实测余量；追踪档装的是 fmt2jpg 从原始帧软件编码的结果，体积分布完全不同
  * （QVGA q=6 实测 39KB，已经超过传感器档 32KB 的上限），继续用后者的余量会
@@ -269,10 +300,14 @@ static bool raw_slots_alloc(uint32_t res)
     }
     size_t cap = camera_drv_max_raw(res);
     size_t snap_cap = pub_cap_for(res, true);
+    size_t prev_cap = (size_t)(camera_drv_width(res) / TRACK_PREVIEW_SCALE) *
+                      (size_t)(camera_drv_height(res) / TRACK_PREVIEW_SCALE) * 2u;
     uint8_t *b0 = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     uint8_t *b1 = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     uint8_t *snap = heap_caps_malloc(snap_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (b0 == NULL || b1 == NULL || snap == NULL) {
+    uint8_t *enc = heap_caps_malloc(snap_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint8_t *prev = heap_caps_malloc(prev_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (b0 == NULL || b1 == NULL || snap == NULL || enc == NULL || prev == NULL) {
         if (b0 != NULL) {
             heap_caps_free(b0);
         }
@@ -282,8 +317,14 @@ static bool raw_slots_alloc(uint32_t res)
         if (snap != NULL) {
             heap_caps_free(snap);
         }
-        ESP_LOGE(TAG, "PSRAM raw slot alloc failed (%u B x2 + %u B)",
-                 (unsigned)cap, (unsigned)snap_cap);
+        if (enc != NULL) {
+            heap_caps_free(enc);
+        }
+        if (prev != NULL) {
+            heap_caps_free(prev);
+        }
+        ESP_LOGE(TAG, "PSRAM raw slot alloc failed (%u B x2 + %u B x2 + %u B)",
+                 (unsigned)cap, (unsigned)snap_cap, (unsigned)prev_cap);
         return false;
     }
 
@@ -298,6 +339,11 @@ static bool raw_slots_alloc(uint32_t res)
     s_raw_w = camera_drv_width(res);
     s_raw_h = camera_drv_height(res);
     raw_unlock();
+
+    s_enc_buf = enc;
+    s_enc_cap = snap_cap;
+    s_prev_buf = prev;
+    s_prev_cap = prev_cap;
 
     lock();
     s_snap_buf = snap;
@@ -341,6 +387,18 @@ static void raw_slots_free(void)
     s_snap_len = 0;
     s_snapshot_pending = false;
     unlock();
+
+    /* 编码暂存和预览缓冲只在发布任务里用，和本函数同任务，不需要额外同步。 */
+    if (s_enc_buf != NULL) {
+        heap_caps_free(s_enc_buf);
+        s_enc_buf = NULL;
+    }
+    s_enc_cap = 0;
+    if (s_prev_buf != NULL) {
+        heap_caps_free(s_prev_buf);
+        s_prev_buf = NULL;
+    }
+    s_prev_cap = 0;
 
     if (b0 != NULL) {
         heap_caps_free(b0);
@@ -454,7 +512,7 @@ static const char *res_str(uint32_t res)
 
 /* 读配置只拷 cam 相关字段：相机任务不应该因为别的参数变化去碰 NVS/业务结构。 */
 static bool read_cam_cfg(uint32_t *policy, uint32_t *res, uint32_t *quality,
-                         uint32_t *fps_cap, uint32_t *overlay)
+                         uint32_t *fps_cap, uint32_t *overlay, uint32_t *track_div)
 {
     if (s_cfg == NULL || s_cfg_mutex == NULL) {
         return false;
@@ -467,6 +525,7 @@ static bool read_cam_cfg(uint32_t *policy, uint32_t *res, uint32_t *quality,
     *quality = s_cfg->cam_quality;
     *fps_cap = s_cfg->cam_fps_cap;
     *overlay = s_cfg->overlay_mask;
+    *track_div = s_cfg->track_stream_div;
     xSemaphoreGive(s_cfg_mutex);
     return true;
 }
@@ -673,21 +732,187 @@ static void publish_frame(const camera_drv_frame_t *frame, uint32_t now)
     }
 }
 
-/* 追踪档的一帧：原始帧拷进没被 track 任务占用的槽（换字节序）、seq++、唤醒
- * 等待者；两个槽都忙就丢帧并计数。发布任务自己不发布 JPEG——只有快照请求
- * 在等时，才用 fmt2jpg 编码这一帧（不画框），不依赖 track 任务。 */
+/* ---- 追踪档预览编码 ---- */
+
+/* fmt2jpg_cb 的输出落进预分配的 PSRAM 暂存：不每帧 malloc 128KB，也省掉
+ * 编码结果再拷一次的开销。溢出说明 q/分辨率假设不成立，直接丢这一帧。 */
+typedef struct {
+    uint8_t *buf;
+    size_t   cap;
+    size_t   len;
+    bool     overflow;
+} jpg_sink_t;
+
+static size_t jpg_sink_cb(void *arg, size_t index, const void *data, size_t len)
+{
+    (void)index;
+    jpg_sink_t *sink = (jpg_sink_t *)arg;
+    if (len == 0) {
+        return 0;
+    }
+    if (sink->len + len > sink->cap) {
+        sink->overflow = true;
+        return 0;
+    }
+    memcpy(sink->buf + sink->len, data, len);
+    sink->len += len;
+    return len;
+}
+
+/* 把槽里的 RGB565（小端）编码进 s_enc_buf，返回 JPEG 长度，0 表示失败。 */
+static size_t encode_frame(const uint8_t *rgb565, uint16_t w, uint16_t h, uint8_t quality)
+{
+    if (s_enc_buf == NULL || s_enc_cap == 0) {
+        return 0;
+    }
+    jpg_sink_t sink = { .buf = s_enc_buf, .cap = s_enc_cap, .len = 0, .overflow = false };
+    if (!fmt2jpg_cb((uint8_t *)rgb565, (size_t)w * (size_t)h * 2u, w, h,
+                    PIXFORMAT_RGB565, quality, jpg_sink_cb, &sink) ||
+        sink.len == 0 || sink.overflow) {
+        return 0;
+    }
+    return sink.len;
+}
+
+static inline void put_green(uint8_t *p)
+{
+    /* RGB565 小端 0x07E0：低字节在前 */
+    p[0] = 0xE0;
+    p[1] = 0x07;
+}
+
+/* 2×2 平均缩到 1/2 分辨率，顺带把绿框画进预览缓冲（坐标同样按比例缩）。
+ * 只读原始槽，写入只落在预览缓冲：检测任务同一时间也在读这帧，互不影响。 */
+static void build_preview(const uint8_t *src, uint16_t sw, uint16_t sh, uint8_t *dst,
+                          bool box_valid, float cx, float cy, float bw, float bh)
+{
+    const int dw = (int)(sw / TRACK_PREVIEW_SCALE);
+    const int dh = (int)(sh / TRACK_PREVIEW_SCALE);
+    if (dw <= 0 || dh <= 0) {
+        return;
+    }
+    const size_t sstride = (size_t)sw * 2u;
+    const size_t dstride = (size_t)dw * 2u;
+
+    for (int y = 0; y < dh; y++) {
+        const uint8_t *r0 = src + (size_t)(y * TRACK_PREVIEW_SCALE) * sstride;
+        const uint8_t *r1 = r0 + sstride;
+        uint8_t *d = dst + (size_t)y * dstride;
+        for (int x = 0; x < dw; x++) {
+            const uint8_t *p0 = r0 + (size_t)(x * TRACK_PREVIEW_SCALE) * 2u;
+            const uint8_t *p1 = r1 + (size_t)(x * TRACK_PREVIEW_SCALE) * 2u;
+            /* 直接对 r5/g6/b5 分量求和再 >>2，避免逐像素还原成 888 的乘法。 */
+            uint32_t r = ((uint32_t)p0[1] >> 3) + ((uint32_t)p0[3] >> 3) +
+                         ((uint32_t)p1[1] >> 3) + ((uint32_t)p1[3] >> 3);
+            uint32_t g = ((((uint32_t)p0[1] & 7u) << 3) | ((uint32_t)p0[0] >> 5)) +
+                         ((((uint32_t)p0[3] & 7u) << 3) | ((uint32_t)p0[2] >> 5)) +
+                         ((((uint32_t)p1[1] & 7u) << 3) | ((uint32_t)p1[0] >> 5)) +
+                         ((((uint32_t)p1[3] & 7u) << 3) | ((uint32_t)p1[2] >> 5));
+            uint32_t b = ((uint32_t)p0[0] & 31u) + ((uint32_t)p0[2] & 31u) +
+                         ((uint32_t)p1[0] & 31u) + ((uint32_t)p1[2] & 31u);
+            uint16_t v = (uint16_t)(((r + 2u) >> 2) << 11) |
+                         (uint16_t)(((g + 2u) >> 2) << 5) |
+                         (uint16_t)((b + 2u) >> 2);
+            d[2 * x] = (uint8_t)(v & 0xFFu);
+            d[2 * x + 1] = (uint8_t)(v >> 8);
+        }
+    }
+
+    if (!box_valid || bw <= 0.0f || bh <= 0.0f) {
+        return;
+    }
+    const float k = 1.0f / (float)TRACK_PREVIEW_SCALE;
+    int x0 = (int)((cx - bw * 0.5f) * k);
+    int y0 = (int)((cy - bh * 0.5f) * k);
+    int x1 = x0 + (int)(bw * k);
+    int y1 = y0 + (int)(bh * k);
+    if (x0 < 0) {
+        x0 = 0;
+    }
+    if (y0 < 0) {
+        y0 = 0;
+    }
+    if (x1 > dw - 1) {
+        x1 = dw - 1;
+    }
+    if (y1 > dh - 1) {
+        y1 = dh - 1;
+    }
+    for (int t = 0; t < 2; t++) {
+        int top = y0 + t;
+        int bottom = y1 - t;
+        int left = x0 + t;
+        int right = x1 - t;
+        if (top > bottom || left > right) {
+            break;
+        }
+        for (int x = left; x <= right; x++) {
+            put_green(dst + (size_t)top * dstride + (size_t)x * 2u);
+            put_green(dst + (size_t)bottom * dstride + (size_t)x * 2u);
+        }
+        for (int y = top + 1; y < bottom; y++) {
+            put_green(dst + (size_t)y * dstride + (size_t)left * 2u);
+            put_green(dst + (size_t)y * dstride + (size_t)right * 2u);
+        }
+    }
+}
+
+/* 把 s_enc_buf 里的 JPEG 塞进发布缓冲并唤醒流任务；save_snap=true 时同步
+ * 留一份给快照端点。发布缓冲是"最新一帧"语义，覆盖旧的不会排队。 */
+static void publish_staged(size_t len, uint32_t now, bool save_snap)
+{
+    bool published = false;
+    lock();
+    if (s_pub != NULL && len <= s_pub_cap) {
+        memcpy(s_pub, s_enc_buf, len);
+        s_frame_len = len;
+        s_frame_gen++;
+        s_last_frame_ms = now;
+        published = true;
+    }
+    if (save_snap && s_snap_buf != NULL && len <= s_snap_cap) {
+        memcpy(s_snap_buf, s_enc_buf, len);
+        s_snap_len = len;
+    }
+    unlock();
+
+    if (published && s_frame_wait_task != NULL) {
+        xTaskNotifyGive(s_frame_wait_task);
+    }
+}
+
+/* 追踪档的一帧：原始帧拷进没被 track 任务占用的槽（换字节序）、先交给检测、
+ * 再编码预览；两个槽都忙就丢帧并计数。
+ *
+ * 预览编码在这里（发布任务，Core1）而不是 track 任务（Core0）：槽在编码前
+ * 就已经标 ready 并唤醒 track 任务，检测和编码真正并行，预览帧率不再被
+ * track_process 的耗时拖住，检测也不会被编码拖住。
+ * 预览写到独立的 1/2 分辨率缓冲（见 TRACK_PREVIEW_SCALE），只读原始槽，
+ * 检测拿到的像素不会被画框改动。没有流客户端时连编码都不做。
+ * /cam/snapshot 仍用同一帧的**无框、全分辨率**编码，不依赖 track 任务。 */
 static void track_frame(const camera_drv_frame_t *frame, uint32_t now)
 {
     cam_capture_log_t log;
     memset(&log, 0, sizeof(log));
 
     bool snap_pending;
+    bool stream_active;
+    bool box_valid;
+    bool encode_due;
+    float bcx, bcy, bw, bh;
     uint32_t user_q;
     lock();
     s_fail_count = 0;
     capture_stats_locked(now, &log);
     snap_pending = s_snapshot_pending;
+    stream_active = s_stream_active;
+    box_valid = s_track_box_valid;
+    bcx = s_track_box_cx;
+    bcy = s_track_box_cy;
+    bw = s_track_box_w;
+    bh = s_track_box_h;
     user_q = s_applied_quality;
+    encode_due = (s_track_enc_n++ % (s_track_enc_div != 0 ? s_track_enc_div : 1)) == 0;
     unlock();
 
     int idx = -1;
@@ -728,43 +953,43 @@ static void track_frame(const camera_drv_frame_t *frame, uint32_t now)
     }
     copy_rgb565_le(s_raw_buf[idx], frame->data, len);
 
-    if (snap_pending) {
-        uint8_t *jpg = NULL;
-        size_t jpg_len = 0;
-        if (fmt2jpg(s_raw_buf[idx], len, frame->width, frame->height, PIXFORMAT_RGB565,
-                    soft_jpg_quality(user_q), &jpg, &jpg_len)) {
-            bool published = false;
-            lock();
-            s_snapshot_pending = false;
-            if (s_pub != NULL && jpg_len <= s_pub_cap) {
-                memcpy(s_pub, jpg, jpg_len);
-                s_frame_len = jpg_len;
-                s_frame_gen++;
-                s_last_frame_ms = now;
-                published = true;
-            }
-            if (s_snap_buf != NULL && jpg_len <= s_snap_cap) {
-                memcpy(s_snap_buf, jpg, jpg_len);
-                s_snap_len = jpg_len;
-            }
-            unlock();
-            free(jpg);
-            if (published && s_frame_wait_task != NULL) {
-                xTaskNotifyGive(s_frame_wait_task);
-            }
-        } else {
-            lock();
-            s_snapshot_pending = false; /* 编码失败不等下一帧重试，页面会再请求 */
-            unlock();
-            ESP_LOGW(TAG, "snapshot fmt2jpg failed");
-        }
-    }
-
+    /* 先交帧再编码：track 任务拿到帧就开始检测，不必等这帧的预览编码。
+     * 之后编码只读这个槽，不会与检测冲突。 */
     raw_lock();
     s_raw_seq[idx] = ++s_raw_next_seq;
     s_raw_ready[idx] = true;
     raw_unlock();
     raw_notify_waiter();
+
+    if (snap_pending) {
+        size_t jpg_len = encode_frame(s_raw_buf[idx], frame->width, frame->height,
+                                      soft_jpg_quality(user_q));
+        lock();
+        s_snapshot_pending = false; /* 编码失败不等下一帧重试，页面会再请求 */
+        unlock();
+        if (jpg_len != 0) {
+            publish_staged(jpg_len, now, true);
+        } else {
+            ESP_LOGW(TAG, "snapshot fmt2jpg failed");
+        }
+    } else if (stream_active && encode_due && s_prev_buf != NULL) {
+        /* 预览走 1/2 分辨率：编码耗时与像素数成正比，全尺寸在真机上要
+         * ~115ms，半尺寸约 1/4；画框也画在缩放后的缓冲上。 */
+        build_preview(s_raw_buf[idx], frame->width, frame->height, s_prev_buf,
+                      box_valid, bcx, bcy, bw, bh);
+        int64_t t_enc = esp_timer_get_time();
+        size_t jpg_len = encode_frame(s_prev_buf,
+                                      (uint16_t)(frame->width / TRACK_PREVIEW_SCALE),
+                                      (uint16_t)(frame->height / TRACK_PREVIEW_SCALE),
+                                      preview_jpg_quality(user_q));
+        uint32_t enc_us = (uint32_t)(esp_timer_get_time() - t_enc);
+        lock();
+        s_track_enc_us = enc_us;
+        unlock();
+        if (jpg_len != 0) {
+            publish_staged(jpg_len, now, false);
+        }
+    }
 }
 
 /* 相机每次 init/deinit/失败都从头校准；这些状态只归 cam_task 使用。 */
@@ -941,9 +1166,9 @@ static void cam_task(void *arg)
 
     for (;;) {
         uint32_t now = now_ms();
-        uint32_t cfg_policy, cfg_res, cfg_quality, cfg_fps_cap, cfg_overlay;
+        uint32_t cfg_policy, cfg_res, cfg_quality, cfg_fps_cap, cfg_overlay, cfg_track_div = 1;
         bool have_cfg = read_cam_cfg(&cfg_policy, &cfg_res, &cfg_quality,
-                                     &cfg_fps_cap, &cfg_overlay);
+                                     &cfg_fps_cap, &cfg_overlay, &cfg_track_div);
 
         /* track 任务 release 之后把推迟释放的原始帧槽收回来（不嵌套 s_lock）。 */
         raw_collect_pending();
@@ -965,6 +1190,8 @@ static void cam_task(void *arg)
         if (have_cfg) {
             s_cached_overlay = cfg_overlay;
             s_cfg_res = cfg_res;
+            /* 追踪档预览编码分频：1 = 每帧都编码发布（最流畅）。 */
+            s_track_enc_div = cfg_track_div != 0 ? cfg_track_div : 1;
             if (cfg_fps_cap != s_user_fps_cap) {
                 s_user_fps_cap = cfg_fps_cap;
                 apply_rate_cap_locked();
@@ -1857,49 +2084,38 @@ uint32_t bench_cam_raw_drops(void)
     return drops;
 }
 
-esp_err_t bench_cam_publish_jpeg(const uint8_t *jpg, size_t len, uint16_t w, uint16_t h,
-                                 uint32_t seq)
+void bench_cam_set_track_box(bool valid, float cx, float cy, float w, float h)
 {
-    if (jpg == NULL || len == 0) {
-        return ESP_ERR_INVALID_ARG;
-    }
     if (s_lock == NULL) {
-        return ESP_ERR_INVALID_STATE;
+        return;
     }
-    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(200)) != pdTRUE) {
-        return ESP_ERR_TIMEOUT;
-    }
+    lock();
+    s_track_box_valid = valid;
+    s_track_box_cx = cx;
+    s_track_box_cy = cy;
+    s_track_box_w = w;
+    s_track_box_h = h;
+    unlock();
+}
 
-    esp_err_t e = ESP_OK;
-    bool published = false;
-    if (s_state != CAM_ON || s_pub == NULL) {
-        e = ESP_ERR_INVALID_STATE;
-    } else if (len > s_pub_cap) {
-        e = ESP_ERR_INVALID_SIZE;
-        if ((s_big_frame_drops++ % 60u) == 0) {
-            ESP_LOGW(TAG, "track frame %u B exceeds publish buffer %u B, dropped",
-                     (unsigned)len, (unsigned)s_pub_cap);
-        }
-    } else {
-        memcpy(s_pub, jpg, len);
-        s_frame_len = len;
-        s_frame_gen++;
-        s_last_frame_ms = now_ms();
-        s_frame_seq = seq;
-        published = true;
-        if (w != camera_drv_width(s_applied_res) || h != camera_drv_height(s_applied_res)) {
-            if ((s_big_frame_drops++ % 60u) == 0) {
-                ESP_LOGW(TAG, "track frame %ux%u != camera %ux%u",
-                         (unsigned)w, (unsigned)h,
-                         (unsigned)camera_drv_width(s_applied_res),
-                         (unsigned)camera_drv_height(s_applied_res));
-            }
-        }
+uint32_t bench_cam_track_encode_us(void)
+{
+    if (s_lock == NULL) {
+        return 0;
     }
-    xSemaphoreGive(s_lock);
+    lock();
+    uint32_t us = s_track_enc_us;
+    unlock();
+    return us;
+}
 
-    if (published && s_frame_wait_task != NULL) {
-        xTaskNotifyGive(s_frame_wait_task);
+bool bench_cam_track_mode_active(void)
+{
+    if (s_lock == NULL) {
+        return false;
     }
-    return e;
+    lock();
+    bool active = s_track_active;
+    unlock();
+    return active;
 }

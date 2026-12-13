@@ -1048,7 +1048,7 @@ static void test_track_defaults(void)
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 6.0f, cfg.track_deadband_px);
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.35f, cfg.track_score_thr);
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.55f, cfg.track_ncc_thr);
-    TEST_ASSERT_EQUAL_INT(2, cfg.track_stream_div);
+    TEST_ASSERT_EQUAL_INT(1, cfg.track_stream_div);
 }
 
 /* 32. 物体跟随字段边界：与前端表单 min/max 一一对应 */

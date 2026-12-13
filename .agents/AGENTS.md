@@ -53,7 +53,7 @@ ctest --test-dir tests/native/build --output-on-failure
 |---|---|---|---|---|
 | sampler_task | Core0 | 22 | 3072 | 50ms 周期采样：读 4 路 PCNT + GPIO 电平 → 采集器运算 → 遥控仲裁 → 舵机控制链 |
 | ws_push_task | Core0 | 15 | 8192 | 100ms 推送遥测帧（单任务 WS 发送） |
-| track_task | Core0 | 4 | 8192 | 物体跟随：取 RGB565 原始帧 → 跟踪 → 画框编码发布 → 云台目标角（track_ctl） |
+| track_task | Core0 | 4 | 8192 | 物体跟随：取 RGB565 原始帧 → 跟踪检测 → 检测框交发布任务 → 云台目标角（track_ctl） |
 | httpd server | Core1 |  5 | 8192 | 静态页/API/WS 命令解析；不跑 MJPEG 循环 |
 | cam_publish_task | Core1 | 6 | 6144 | 相机 init/deinit/取帧/发布缓冲/预览计时；唯一碰相机句柄的任务 |
 | cam_stream_task | Core1 | 5 | 4096 | 接管 `/cam/stream` 异步请求，按网络自适应后的有效帧率发 MJPEG |

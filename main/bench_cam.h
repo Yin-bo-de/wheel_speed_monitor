@@ -110,14 +110,23 @@ void bench_cam_set_track_mode(bool enable);
 bool bench_cam_track_mode(void);
 
 /* track 任务侧：阻塞等待一帧新的 RGB565 原始帧，wait_ms 超时返回 ESP_ERR_TIMEOUT。
- * 返回的槽在 bench_cam_raw_release() 之前由调用方独占（可原地画框、编码）。
+ * 返回的槽在 bench_cam_raw_release() 之前由调用方独占（只读检测）。
  * 相机空闲（按需待机）时像快照一样触发启动；追踪模式没开时返回
- * ESP_ERR_INVALID_STATE。单消费者：release() 不带参数，靠最近一次 acquire 记账。 */
+ * ESP_ERR_INVALID_STATE。单消费者：release() 不带参数，靠最近一次 acquire 记账。
+ *
+ * 预览编码不在这里做：发布任务填好槽之后自己画框、编码、发布。检测与编码
+ * 分在两个核上并行，预览帧率不再被 track_process 的耗时拖住。 */
 esp_err_t bench_cam_raw_acquire(bench_cam_raw_t *out, uint32_t wait_ms);
 void bench_cam_raw_release(void);
 
-/* track 任务侧：把（已画框的）JPEG 发布进现有发布缓冲并唤醒流任务。 */
-esp_err_t bench_cam_publish_jpeg(const uint8_t *jpg, size_t len, uint16_t w, uint16_t h, uint32_t seq);
+/* track 任务侧：把最新检测结果交给发布任务，编码预览前画进原始帧。
+ * valid=false 时不画（SEARCH/LOST/退出跟随）。坐标是原始帧像素。 */
+void bench_cam_set_track_box(bool valid, float cx, float cy, float w, float h);
+
+/* 最近一次追踪档预览编码耗时（微秒），供 tracker 遥测展示。 */
+uint32_t bench_cam_track_encode_us(void);
+/* 当前是否真的处在追踪档（RGB565 已生效），流任务据此决定发送节奏。 */
+bool bench_cam_track_mode_active(void);
 
 /* 两个原始帧槽都被 track 任务占用而丢掉的帧数（诊断用）。 */
 uint32_t bench_cam_raw_drops(void);

@@ -81,7 +81,7 @@ void cfg_params_default(cfg_params_t *cfg)
     /* 比 tracker 组件默认的 0.60 低：参考图来自手机相机，与实拍画面的光照和
      * 白平衡不是同一套，0.60 在现场基本锁不上。 */
     cfg->track_hist_thr = 0.40f;
-    cfg->track_stream_div = 2;
+    cfg->track_stream_div = 1;
 }
 
 /* 脉宽数组（两档与手动目标同量程）：逐元素判边界，前后轴互不牵连——
