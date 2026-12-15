@@ -77,6 +77,13 @@ static uint32_t now_ms(void)
     return xTaskGetTickCount() * portTICK_PERIOD_MS;
 }
 
+/* tracker 分阶段计时用：esp_timer 单调微秒；转 uint32 的回绕不影响差值。 */
+static uint32_t track_clock_us(void *user)
+{
+    (void)user;
+    return (uint32_t)esp_timer_get_time();
+}
+
 /* track 任务每轮读一次配置；拿不到锁就沿用上一份，不为它卡住取帧。 */
 typedef struct {
     uint8_t auto_src;
@@ -374,6 +381,7 @@ static bool ctx_rebuild(void **mem, track_ctx_t **ctx, uint16_t w, uint16_t h,
     }
     *mem = m;
     *ctx = (track_ctx_t *)m;
+    track_set_clock(*ctx, track_clock_us, NULL);
     ESP_LOGI(TAG, "track ctx %ux%u (%u B PSRAM)", (unsigned)w, (unsigned)h, (unsigned)need);
     return true;
 }
@@ -406,6 +414,14 @@ static void track_task(void *arg)
     uint32_t stat_frames = 0;
     uint32_t stat_proc_sum = 0;
     uint32_t stat_proc_max = 0;
+    /* 窗口内分阶段耗时累计（微秒）与堆余量累计（字节），5 秒日志取平均。 */
+    uint64_t stat_integ_sum = 0;
+    uint64_t stat_coarse_sum = 0;
+    uint64_t stat_verify_sum = 0;
+    uint64_t stat_refine_sum = 0;
+    uint64_t stat_int_free_sum = 0;
+    uint64_t stat_int_largest_sum = 0;
+    uint64_t stat_psram_free_sum = 0;
     /* 状态切换单独打一行：锁上/丢失的瞬间带着分数，调门限和查丢失原因
      * 都靠它（5 秒日志只看得到窗口末尾的瞬时值）。 */
     track_state_t prev_state = TRACK_STATE_IDLE;
@@ -464,6 +480,13 @@ static void track_task(void *arg)
             stat_frames = 0;
             stat_proc_sum = 0;
             stat_proc_max = 0;
+            stat_integ_sum = 0;
+            stat_coarse_sum = 0;
+            stat_verify_sum = 0;
+            stat_refine_sum = 0;
+            stat_int_free_sum = 0;
+            stat_int_largest_sum = 0;
+            stat_psram_free_sum = 0;
             vTaskDelay(pdMS_TO_TICKS(TRACK_IDLE_POLL_MS));
             continue;
         }
@@ -543,27 +566,53 @@ static void track_task(void *arg)
         }
 
         /* 5 秒一行：loop 是检测循环帧率，proc 是 track_process 单帧耗时，
-         * enc 是发布任务最近一次预览编码耗时，drops 是槽忙丢掉的采集帧。 */
+         * enc 是发布任务最近一次预览编码耗时，drops 是槽忙丢掉的采集帧。
+         * 分阶段耗时与堆余量按窗口取平均，用来判断 PSRAM 访问是否真是耗时
+         * 大头，以及内部 SRAM 还有多少余量可给工作缓冲。 */
         stat_frames++;
         stat_proc_sum += proc_us;
         if (proc_us > stat_proc_max) {
             stat_proc_max = proc_us;
         }
+        stat_integ_sum += res.prof_integ_us;
+        stat_coarse_sum += res.prof_coarse_us;
+        stat_verify_sum += res.prof_verify_us;
+        stat_refine_sum += res.prof_refine_us;
+        stat_int_free_sum += heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+        stat_int_largest_sum += heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+        stat_psram_free_sum += heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
         if (t - stat_t0 >= TRACK_STAT_WINDOW_MS) {
             uint32_t drops = bench_cam_raw_drops();
+            const double inv_frames = 1.0 / (double)stat_frames;
             ESP_LOGI(TAG,
                      "track 5s: loop=%.1ffps proc avg=%.1fms max=%.1fms enc=%.1fms "
-                     "state=%d score/ncc/hist=%.2f/%.2f/%.2f box=%.0fx%.0f drops=%lu",
+                     "state=%d score/ncc/hist=%.2f/%.2f/%.2f box=%.0fx%.0f drops=%lu "
+                     "integ=%.1fms coarse=%.1fms verify=%.1fms refine=%.1fms "
+                     "int_free=%u int_largest=%u psram_free=%u",
                      (float)stat_frames * 1000.0f / (float)(t - stat_t0),
                      (double)stat_proc_sum / (double)stat_frames / 1000.0,
                      (double)stat_proc_max / 1000.0,
                      (double)bench_cam_track_encode_us() / 1000.0,
                      (int)res.state, (double)res.score, (double)res.ncc, (double)res.hist,
-                     (double)res.w, (double)res.h, (unsigned long)drops);
+                     (double)res.w, (double)res.h, (unsigned long)drops,
+                     (double)stat_integ_sum * inv_frames / 1000.0,
+                     (double)stat_coarse_sum * inv_frames / 1000.0,
+                     (double)stat_verify_sum * inv_frames / 1000.0,
+                     (double)stat_refine_sum * inv_frames / 1000.0,
+                     (unsigned)(stat_int_free_sum / (uint64_t)stat_frames),
+                     (unsigned)(stat_int_largest_sum / (uint64_t)stat_frames),
+                     (unsigned)(stat_psram_free_sum / (uint64_t)stat_frames));
             stat_t0 = t;
             stat_frames = 0;
             stat_proc_sum = 0;
             stat_proc_max = 0;
+            stat_integ_sum = 0;
+            stat_coarse_sum = 0;
+            stat_verify_sum = 0;
+            stat_refine_sum = 0;
+            stat_int_free_sum = 0;
+            stat_int_largest_sum = 0;
+            stat_psram_free_sum = 0;
         }
 
         /* 丢帧计数由 bench_cam 持有，这里只读出来随状态一起出去（渲染侧不直接

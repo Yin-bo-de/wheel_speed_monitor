@@ -23,6 +23,11 @@ CONFIG_FREERTOS_HZ=1000
 # 默认 -Og 体积偏大，v1 验证台无调试需求，-Os 控 flash
 CONFIG_COMPILER_OPTIMIZATION_SIZE=y
 
+# CPU 用 S3 最高档 240MHz（默认 160）：物体跟随的 tracker 逐像素检测是热点，
+# 160MHz 下单帧 proc 95ms 已逼近 8fps 采集间隔（125ms）；抬频是最便宜的提速。
+# 代价是整机功耗/发热上升，如影响相机或舵机稳定性可退回 160 对照。
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+
 # WiFi 事件任务栈：默认 2304 在 AP 多客户端事件下偏小，提到 4096
 CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4096
 

@@ -58,9 +58,20 @@ typedef struct {
     uint32_t      seq;         /* 对应输入帧序号 */
     uint32_t      lost_frames; /* 连续丢失帧数 */
     uint32_t      proc_us;     /* 由调用方填写，组件不动它 */
+    /* 分阶段耗时（微秒）。未注入时钟回调时恒为 0；只在阶段边界取时钟，
+     * 不进逐像素内层循环。 */
+    uint32_t      prof_integ_us;     /* 积分图构建 */
+    uint32_t      prof_coarse_us;    /* 粗扫：全局/局部搜索 + 候选重扫 */
+    uint32_t      prof_verify_us;    /* verify_cand 累计 */
+    uint32_t      prof_refine_us;    /* refine_local 累计 */
+    uint16_t      prof_refine_calls; /* 本帧 refine_local 调用次数（与时钟无关） */
 } track_result_t;
 
 typedef struct track_ctx_s track_ctx_t;   /* 不透明 */
+
+/* 可选的分阶段计时回调：返回单调微秒时间（允许 uint32 回绕，组件只做差）。
+ * 不注入或传 NULL 时所有 prof_*_us 字段为 0；调用方负责提供可靠时基。 */
+typedef uint32_t (*track_clock_fn_t)(void *user);
 
 void      track_default_cfg(track_cfg_t *cfg);
 
@@ -70,6 +81,9 @@ size_t    track_ctx_size(uint16_t frame_w, uint16_t frame_h);
 /* cfg 传 NULL 用默认配置。mem 不足返回 ESP_ERR_INVALID_SIZE，
  * 指针或帧尺寸非法返回 ESP_ERR_INVALID_ARG。 */
 esp_err_t track_init(void *mem, size_t mem_size, uint16_t frame_w, uint16_t frame_h, const track_cfg_t *cfg);
+
+/* 注入分阶段计时时钟；clock 为 NULL 表示关闭计时（计时字段归零）。 */
+void      track_set_clock(track_ctx_t *ctx, track_clock_fn_t clock, void *user);
 
 /* 越界字段会被夹到安全范围（空值会让搜索无从下手）。 */
 void      track_set_cfg(track_ctx_t *ctx, const track_cfg_t *cfg);

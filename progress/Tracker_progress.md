@@ -115,6 +115,16 @@ state 2 -> 3: score=0.20 ncc=0.50 hist=0.02 box=10x10
 2. **目标在画面里太小**：锁上时框只有 14–16px（正好是 `min_box_px` 下限），说明画面里的目标本身只有十几像素，或者参考图裁得比实际目标大。这个尺寸下跟踪本来就不稳，调门限只能让它锁得更久、不能变准。**需要把目标在画面里做到 40–60px 以上**（靠近、换大目标/标记），参考图也按目标实际大小裁紧。
 3. 用户的 hist 门限显然已经压得很低（hist=0.17 都能锁上，默认搜索态是 0.40），误锁风险高；目标变大、参考图裁干净后应把 hist 提回 0.30–0.40。
 
+### 11. 优化方案阶段 0+1（v1.10.0，待真机验证）
+
+方案文档 `docs/2026-12-15-物体跟随识别准确率与速度优化方案.md` 的阶段 0 和阶段 1（W1/W2/W3/W4）已实现，未改检测门限语义：
+
+- **W1 分阶段遥测**：`track_result_t` 新增 `prof_integ_us` / `prof_coarse_us` / `prof_verify_us` / `prof_refine_us` / `prof_refine_calls`，通过 `track_set_clock()` 注入可选时钟（不注入恒为 0）；`bench_track` 的 5 秒日志追加四阶段均值（ms）和 `int_free` / `int_largest` / `psram_free`（窗口平均），用来验证「PSRAM 随机访问是大头」的假设并决定后续内部 SRAM 工作区大小。
+- **W2 提速**：`sdkconfig.defaults` 切 `CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y`（删 `sdkconfig` 重生成已确认 240）；tracker 组件源文件单独 `-O2`（compile_commands 里 `-Os` 后跟 `-O2`，后者生效）。
+- **W3 细化预算**：先对全部候选做一次 `verify_cand`，按 `score+ncc+hist`（0.02 量化、相近保持粗扫顺序）排序，只对预算内的候选跑 `refine_local`（SEARCH 最多 2、TRACK/LOST 最多 1），命中即停；未细化的候选按初步指标参与「离门限最近」上报。
+- **W4 前端**：物体跟随页加「从设备画面取参考图」按钮（`/cam/snapshot`，503 按 1200/2200ms 重试），与本地选图共用裁剪上传流程，并用换图代数防止旧快照覆盖新图；提示补「目标占 40–60px 以上、参考图裁紧」。
+- 宿主机单测 17/17 通过（`track_detect` 新增 `test_profiler_stage_times`、`test_refine_budget`，13 个用例）；`idf.py build` 零告警，版本 1.10.0。真机效果待烧录后看 5 秒日志的新字段与锁定表现。
+
 ---
 
 ## 三、验证状态

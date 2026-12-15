@@ -130,6 +130,20 @@ static double now_us(void)
     return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec / 1e3;
 }
 
+/* 假时钟：每次调用推进固定步长，相邻两次取值的差就是步长。 */
+typedef struct {
+    uint32_t now;
+    uint32_t step;
+} fake_clock_t;
+
+static uint32_t fake_clock_us(void *user)
+{
+    fake_clock_t *c = (fake_clock_t *)user;
+    const uint32_t t = c->now;
+    c->now += c->step;
+    return t;
+}
+
 /* 1. 没有参考图：IDLE，不碰像素，序号原样回填、proc_us 不动 */
 static void test_idle_without_ref(void)
 {
@@ -540,6 +554,110 @@ static void test_static_target_scale_stable(void)
     }
 }
 
+/* 12. 分阶段耗时：注入假时钟时按阶段累加；不注入或 IDLE 路径全为 0 */
+static void test_profiler_stage_times(void)
+{
+    fixture_t f;
+    fixture_init(&f);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_set_ref(f.ctx, &f.ref));
+    fill_bg();
+    draw_target(120, 70, 48, 48);
+
+    track_result_t res;
+    memset(&res, 0, sizeof(res));
+    /* 不注入时钟：计时字段全 0，但 refine 计数照常统计（预算测试依赖它） */
+    process(&f, 1, 1000, &res);
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_SEARCH, res.state);
+    TEST_ASSERT_EQUAL_UINT32(0, res.prof_integ_us);
+    TEST_ASSERT_EQUAL_UINT32(0, res.prof_coarse_us);
+    TEST_ASSERT_EQUAL_UINT32(0, res.prof_verify_us);
+    TEST_ASSERT_EQUAL_UINT32(0, res.prof_refine_us);
+    TEST_ASSERT_TRUE(res.prof_refine_calls >= 1);
+    TEST_ASSERT_TRUE(res.prof_refine_calls <= 2);
+
+    /* 注入假时钟：每个被计时的阶段恰好跨一次时钟调用（差值 = step），
+     * verify 按每次 verify_cand 累加，refine 按每次 refine_local 累加。 */
+    fake_clock_t clk = { 0, 100 };
+    track_set_clock(f.ctx, fake_clock_us, &clk);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_set_ref(f.ctx, &f.ref));
+    process(&f, 2, 1033, &res);
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_SEARCH, res.state);
+    TEST_ASSERT_EQUAL_UINT32(100, res.prof_integ_us);
+    TEST_ASSERT_EQUAL_UINT32(100, res.prof_coarse_us);
+    TEST_ASSERT_EQUAL_UINT32(0, res.prof_verify_us % 100);
+    TEST_ASSERT_EQUAL_UINT32(100u * res.prof_refine_calls, res.prof_refine_us);
+    TEST_ASSERT_TRUE(res.prof_refine_calls >= 1);
+    TEST_ASSERT_TRUE(res.prof_refine_calls <= 2);
+    /* 至少一次初步验证 + 每次细化后各一次验证 */
+    TEST_ASSERT_TRUE(res.prof_verify_us >= 100u * (res.prof_refine_calls + 1u));
+    fixture_free(&f);
+
+    /* IDLE（无参考图）提前返回：即使有时钟，计时与计数也必须清零，
+     * 不能把上一次留在 out 里的值带出去。 */
+    fixture_t idle;
+    fixture_init(&idle);
+    fake_clock_t idle_clk = { 0, 100 };
+    track_set_clock(idle.ctx, fake_clock_us, &idle_clk);
+    fill_bg();
+    memset(&res, 0xFF, sizeof(res));
+    res.proc_us = 777;
+    process(&idle, 3, 2000, &res);
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_IDLE, res.state);
+    TEST_ASSERT_EQUAL_UINT32(0, res.prof_integ_us);
+    TEST_ASSERT_EQUAL_UINT32(0, res.prof_coarse_us);
+    TEST_ASSERT_EQUAL_UINT32(0, res.prof_verify_us);
+    TEST_ASSERT_EQUAL_UINT32(0, res.prof_refine_us);
+    TEST_ASSERT_EQUAL_UINT32(0, res.prof_refine_calls);
+    TEST_ASSERT_EQUAL_UINT32(777, res.proc_us);
+    fixture_free(&idle);
+}
+
+/* 13. 细化预算：SEARCH 最多 2 个候选、TRACK/LOST 最多 1 个；
+ *     预算内首个候选没过能落到下一个候选 */
+static void test_refine_budget(void)
+{
+    fixture_t f;
+    fixture_init(&f);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_set_ref(f.ctx, &f.ref));
+
+    track_result_t res;
+    /* 两处同色干扰物都不可能通过验证，但颜色均值能过 score 门限：
+     * 第一个细化失败后预算内还能落到第二个（SEARCH 预算 2）。 */
+    fill_bg();
+    draw_distractor(30, 30, 60, 60);
+    draw_distractor(210, 140, 60, 60);
+    process(&f, 1, 1000, &res);
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_SEARCH, res.state);
+    /* 两个候选都过 score 门限、都细化失败：预算 2 被用满，证明首个候选
+     * 不成时会落到后续候选，而不会在第一个上停住。 */
+    TEST_ASSERT_EQUAL_UINT32(2, res.prof_refine_calls);
+
+    /* 目标与干扰物同场：目标预估分最高，细化通过后立即停止，
+     * SEARCH 预算 2 只花 1 次。 */
+    fill_bg();
+    draw_target(120, 70, 48, 48);
+    draw_distractor(200, 140, 60, 60);
+    process(&f, 2, 1033, &res);
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_SEARCH, res.state);
+    TEST_ASSERT_EQUAL_UINT32(1, res.prof_refine_calls);
+    process(&f, 3, 1066, &res);
+    process(&f, 4, 1099, &res);
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_TRACK, res.state);
+
+    /* TRACK 态预算 1：稳定跟踪帧最多一次细化 */
+    process(&f, 5, 1132, &res);
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_TRACK, res.state);
+    TEST_ASSERT_TRUE(res.prof_refine_calls <= 1);
+
+    /* 目标消失进入 LOST：同样最多一次细化 */
+    fill_bg();
+    process(&f, 6, 1165, &res);
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_LOST, res.state);
+    TEST_ASSERT_TRUE(res.prof_refine_calls <= 1);
+
+    fixture_free(&f);
+}
+
 NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_idle_without_ref, "test_idle_without_ref", __LINE__);
     UnityDefaultTestRun(test_search_then_lock, "test_search_then_lock", __LINE__);
@@ -552,4 +670,6 @@ NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_ctx_and_args, "test_ctx_and_args", __LINE__);
     UnityDefaultTestRun(test_static_target_scale_stable, "test_static_target_scale_stable", __LINE__);
     UnityDefaultTestRun(test_frame_budget, "test_frame_budget", __LINE__);
+    UnityDefaultTestRun(test_profiler_stage_times, "test_profiler_stage_times", __LINE__);
+    UnityDefaultTestRun(test_refine_budget, "test_refine_budget", __LINE__);
 )

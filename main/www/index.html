@@ -310,6 +310,7 @@
     <input type="file" id="trk-file" class="trk-file" accept="image/*">
     <canvas id="trk-canvas" class="trk-canvas" width="320" height="240"></canvas>
     <div class="trk-row">
+      <button id="trk-snap" type="button">从设备画面取参考图</button>
       <button id="trk-full" type="button" disabled>用整张图</button>
       <button id="trk-upload" type="button" disabled>上传为参考图</button>
     </div>
@@ -317,7 +318,8 @@
     <img id="trk-ref" class="trk-ref" alt="设备上的参考图" hidden>
     <p class="hint">选框内拖动是移动，框外拖动是重画一个。裁剪后缩到长边 ≤96、短边 ≥16（保持比例），
       转成 RGB565 小端原始像素上传；distinct 越低说明目标纹理越少，跟踪越容易丢，
-      挑纹理明显的物体（花纹、标志、边缘）效果最好。</p>
+      挑纹理明显的物体（花纹、标志、边缘）效果最好。目标在画面里尽量占 40–60 像素以上，
+      参考图按目标实际大小裁紧；从设备画面取参考图比手机照片稳（同一传感器、同一白平衡）。</p>
   </div>
 </section>
 
@@ -686,10 +688,11 @@ const TRK_WORK_MAX = 2048;   /* 裁剪中间画布长边上限：原图直接画
 const TRK_STATE_TEXT = { idle: "空闲", search: "搜索中", track: "已锁定", lost: "丢失" };
 const TRK_STATE_CLASS = { idle: "idle", search: "search", track: "track", lost: "lost" };
 let trkImg = null, trkImgUrl = null;   /* 已解码的选图与它的 object URL */
+let trkLoadGen = 0;                    /* 换图代数：异步取快照/解码回来时核对，防止旧请求覆盖新图 */
 let trkSel = null;                     /* 选框，源图像素坐标 */
 let trkDrag = null;                    /* 进行中的拖拽 */
 let trkLast = null;                    /* 最近一帧 tracker 遥测 */
-let trkBusy = false;                   /* 上传中 */
+let trkBusy = false;                   /* 上传/取设备画面中 */
 let trkMissing = false;                /* 固件没上报 tracker 块（已提示过） */
 
 function $(id) { return document.getElementById(id); }
@@ -1903,6 +1906,7 @@ function trkSelAll() {
 
 function trkOnFile() {
   const f = $("trk-file").files[0];
+  trkLoadGen++;
   trkImg = null; trkSel = null; trkDrag = null;
   if (trkImgUrl) { URL.revokeObjectURL(trkImgUrl); trkImgUrl = null; }
   trkFitCanvas();
@@ -1939,8 +1943,84 @@ function trkUpdateButtons() {
   $("trk-start").disabled = trkBusy || !hasRef || on;
   $("trk-stop").disabled = trkBusy || !on;
   $("trk-clear").disabled = trkBusy || !hasRef;
+  $("trk-snap").disabled = trkBusy;
   $("trk-full").disabled = trkBusy || !trkImg;
   $("trk-upload").disabled = trkBusy || !trkImg || !trkSel;
+}
+
+/* 用设备自己的原始快照做参考图：与检测同传感器、同曝光白平衡，
+ * 直方图和模板天然贴合，比手机照片稳。追踪档快照不画框、原始分辨率。
+ * 相机按需启动时第一次会 503，重试节奏与 camDownloadSnapshot 一致。 */
+async function trkSnap() {
+  if (trkBusy) return;
+  const gen = ++trkLoadGen;
+  trkBusy = true;
+  trkUpdateButtons();
+  trkSetMsg("正在获取设备画面…");
+  const waits = [1200, 2200];
+  try {
+    let blob = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      let r;
+      try {
+        r = await fetch("/cam/snapshot?t=" + Date.now(), { cache: "no-store" });
+      } catch (_) {
+        if (gen === trkLoadGen) trkSetMsg("获取设备画面失败：请求出错", "err");
+        return;
+      }
+      if (gen !== trkLoadGen) return;   /* 等待期间选了别的图 */
+      if (r.ok) {
+        blob = await r.blob();
+        break;
+      }
+      if (r.status === 503 && attempt < waits.length) {
+        trkSetMsg("相机启动中，稍后重试…");
+        await new Promise(res => setTimeout(res, waits[attempt]));
+        if (gen !== trkLoadGen) return;
+        continue;
+      }
+      trkSetMsg("获取设备画面失败：HTTP " + r.status, "err");
+      return;
+    }
+    if (!blob) {
+      trkSetMsg("获取设备画面失败：相机没有返回画面", "err");
+      return;
+    }
+    if (gen !== trkLoadGen) return;
+    const url = URL.createObjectURL(blob);
+    if (trkImgUrl) URL.revokeObjectURL(trkImgUrl);
+    trkImgUrl = url;
+    trkImg = null; trkSel = null; trkDrag = null;
+    trkFitCanvas();
+    trkDrawCanvas();
+    trkUpdateButtons();
+    trkSetMsg("正在解码设备画面…");
+    const img = new Image();
+    img.onload = () => {
+      if (trkImgUrl !== url) return;   /* 解码期间又换了图 */
+      trkImg = img;
+      trkResetSel();
+      trkFitCanvas();
+      trkDrawCanvas();
+      trkUpdateButtons();
+      trkSetMsg(`已载入设备画面 ${img.naturalWidth}×${img.naturalHeight}，` +
+        "拖动调整选框（目标尽量裁紧）后点「上传为参考图」");
+    };
+    img.onerror = () => {
+      if (trkImgUrl !== url) return;
+      URL.revokeObjectURL(url); trkImgUrl = null;
+      trkFitCanvas();
+      trkDrawCanvas();
+      trkUpdateButtons();
+      trkSetMsg("设备画面解不开，请重试", "err");
+    };
+    img.src = url;
+  } catch (e) {
+    if (gen === trkLoadGen) trkSetMsg("获取设备画面失败：" + ((e && e.message) || e), "err");
+  } finally {
+    trkBusy = false;
+    trkUpdateButtons();
+  }
 }
 
 /* 设备上的参考图缩略图；没有参考图时端点回 404，隐藏掉不留破图标 */
@@ -2812,6 +2892,7 @@ window.addEventListener("DOMContentLoaded", () => {
 
   /* 物体跟随：选图、拖框、上传、三个命令按钮 */
   $("trk-file").addEventListener("change", trkOnFile);
+  $("trk-snap").onclick = trkSnap;
   $("trk-full").onclick = trkSelAll;
   $("trk-upload").onclick = trkUpload;
   $("trk-start").onclick = () => trkCmd("start");

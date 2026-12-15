@@ -21,6 +21,13 @@
 #define TRACK_SCALE_RATIO  1.15f
 /* 与 track_ref.c 的 REF_CROP_DIV 一致，改一处必须改两处。 */
 #define TRACK_CROP_DIV     10
+/* 每帧 refine_local 预算：一次细化约上百次 ZNCC，是真机单帧耗时大头。
+ * SEARCH 候选竞争激烈，多留一个兜底；TRACK/LOST 只在预测附近找，最优候选
+ * 基本就是目标。预算用完即止。 */
+#define TRACK_REFINE_BUDGET_SEARCH 2
+#define TRACK_REFINE_BUDGET_TRACK  1
+/* 候选预估分量化粒度：分差小于 0.02 视为相近，保持粗扫的对比度顺序。 */
+#define TRACK_EST_QUANT    50.0f
 
 /* TRACK/LOST 态只在这几个尺度上找：目标在相邻两帧之间不会忽大忽小。 */
 static const float s_track_scales[] = { 0.80f, 0.90f, 1.00f, 1.12f, 1.25f };
@@ -41,6 +48,8 @@ struct track_ctx_s {
     uint32_t      last_ms;
     uint32_t     *integ;           /* (hw+1)*(hh+1) 积分图 */
     uint8_t      *patch;           /* TRACK_PATCH_MAX² 的验证用 patch */
+    track_clock_fn_t clock;        /* 可选的分阶段计时时钟，NULL 表示不测 */
+    void             *clock_user;
 };
 
 /* 候选框。粗扫阶段坐标和尺寸是半分辨率像素；细扫结束后整体乘 2 换算成
@@ -68,6 +77,12 @@ typedef struct {
 static inline uint16_t rd_px(const uint8_t *p)
 {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+/* 取当前微秒；没有注入时钟时返回 0，调用处用相减得到 0。 */
+static inline uint32_t prof_now(const struct track_ctx_s *ctx)
+{
+    return ctx->clock != NULL ? ctx->clock(ctx->clock_user) : 0u;
 }
 
 /* patch 像素的整数亮度，与 track_ref.c 的 px_luma 同一公式。
@@ -193,6 +208,15 @@ esp_err_t track_init(void *mem, size_t mem_size, uint16_t frame_w, uint16_t fram
     sanitize_cfg(&ctx->cfg);
     ctx->state = TRACK_STATE_IDLE;
     return ESP_OK;
+}
+
+void track_set_clock(track_ctx_t *ctx, track_clock_fn_t clock, void *user)
+{
+    if (ctx == NULL) {
+        return;
+    }
+    ctx->clock = clock;
+    ctx->clock_user = user;
 }
 
 void track_set_cfg(track_ctx_t *ctx, const track_cfg_t *cfg)
@@ -957,6 +981,36 @@ static float cand_quality(const track_cand_t *cand, float thr_score, float thr_n
     return cand->ncc + cand->hist + cand->score;
 }
 
+/* 初步验证后的候选排序：只收 score 过门限的（颜色均值都过不了，细化只会
+ * 白花时间），按 score+ncc+hist 的粗略综合分降序。分差量化到一档以内
+ * 视为相近，插入排序只在严格更大时前移，因此相近时保持粗扫顺序。
+ * 返回可细化候选个数，索引写进 order。 */
+static int cands_rank(const track_cands_t *cands, float thr_score, int *order)
+{
+    int key[TRACK_MAX_CANDS];
+    int n = 0;
+    for (int i = 0; i < cands->n; i++) {
+        const track_cand_t *c = &cands->c[i];
+        if (c->score < thr_score) {
+            continue;
+        }
+        const int k = (int)((c->score + c->ncc + c->hist) * TRACK_EST_QUANT);
+        int pos = n++;
+        order[pos] = i;
+        key[pos] = k;
+        while (pos > 0 && key[pos - 1] < key[pos]) {
+            int tk = key[pos - 1];
+            key[pos - 1] = key[pos];
+            key[pos] = tk;
+            int ti = order[pos - 1];
+            order[pos - 1] = order[pos];
+            order[pos] = ti;
+            pos--;
+        }
+    }
+    return n;
+}
+
 /* α-β 滤波：预测 → 与测量比 → 修位置和速度。尺寸也走同一套，免得框大小
  * 跟着逐帧测量抖。dt 不可信时不外推、直接取测量并清零速度，否则旧速度会
  * 被带到下一帧，框直接飞出去。 */
@@ -1028,6 +1082,11 @@ esp_err_t track_process(track_ctx_t *ctx, const uint8_t *rgb565, uint16_t w, uin
     out->hist = 0.0f;
     out->lost_frames = ctx->lost_frames;
     out->seq = seq;
+    out->prof_integ_us = 0;
+    out->prof_coarse_us = 0;
+    out->prof_verify_us = 0;
+    out->prof_refine_us = 0;
+    out->prof_refine_calls = 0;
 
     if (!ctx->has_ref || ctx->state == TRACK_STATE_IDLE) {
         out->state = TRACK_STATE_IDLE;
@@ -1037,7 +1096,10 @@ esp_err_t track_process(track_ctx_t *ctx, const uint8_t *rgb565, uint16_t w, uin
     const track_cfg_t *cfg = &ctx->cfg;
     const bool global = (ctx->state == TRACK_STATE_SEARCH);
 
+    uint32_t t_phase = prof_now(ctx);
     build_integral(ctx, rgb565);
+    uint32_t t_now = prof_now(ctx);
+    out->prof_integ_us = t_now - t_phase;
 
     track_cands_t cands;
     cands.n = 0;
@@ -1056,6 +1118,8 @@ esp_err_t track_process(track_ctx_t *ctx, const uint8_t *rgb565, uint16_t w, uin
         search_local(ctx, pcx, pcy, &cands);
     }
     refine_cands(ctx, &cands);
+    t_phase = prof_now(ctx);
+    out->prof_coarse_us = t_phase - t_now;
     /* 粗扫在半分辨率网格上结束，之后的验证与细化都按原始分辨率整像素做：
      * 2px 的网格粒度对 ZNCC 太粗。 */
     for (int i = 0; i < cands.n; i++) {
@@ -1068,20 +1132,59 @@ esp_err_t track_process(track_ctx_t *ctx, const uint8_t *rgb565, uint16_t w, uin
     const float thr_score = global ? cfg->score_thr : cfg->score_thr_track;
     const float thr_ncc = global ? cfg->ncc_thr : cfg->ncc_thr_track;
     const float thr_hist = global ? cfg->hist_thr : cfg->hist_thr_track;
+
+    /* 先对全部候选做一次初步验证：只花一次 verify_cand 拿到 score/ncc/hist，
+     * 用于排序和未命中上报；细化约上百次 ZNCC，只给预算内排名靠前的候选。 */
+    for (int i = 0; i < cands.n; i++) {
+        uint32_t tv = prof_now(ctx);
+        verify_cand(ctx, rgb565, &cands.c[i]);
+        uint32_t tv2 = prof_now(ctx);
+        out->prof_verify_us += tv2 - tv;
+    }
+
+    int order[TRACK_MAX_CANDS];
+    const int ranked = cands_rank(&cands, thr_score, order);
+    const int budget = global ? TRACK_REFINE_BUDGET_SEARCH : TRACK_REFINE_BUDGET_TRACK;
     int best = -1;
     float best_q = 0.0f;
     int near = -1;
     float near_margin = 0.0f;
-    for (int i = 0; i < cands.n; i++) {
-        track_cand_t *cand = &cands.c[i];
+
+    int refined = 0;
+    for (int k = 0; k < ranked && refined < budget; k++) {
+        track_cand_t *cand = &cands.c[order[k]];
+        uint32_t tr = prof_now(ctx);
+        refine_local(ctx, rgb565, cand);
+        out->prof_refine_calls++;
+        uint32_t tr2 = prof_now(ctx);
+        out->prof_refine_us += tr2 - tr;
+        uint32_t tv = prof_now(ctx);
         verify_cand(ctx, rgb565, cand);
-        /* 颜色门限都过不了的候选（多半是背景）不必细搜。 */
-        if (cand->score >= thr_score) {
-            refine_local(ctx, rgb565, cand);
-            verify_cand(ctx, rgb565, cand);
-        }
+        uint32_t tv2 = prof_now(ctx);
+        out->prof_verify_us += tv2 - tv;
+        refined++;
         const float q = cand_quality(cand, thr_score, thr_ncc, thr_hist);
-        if (q < 0.0f) {
+        if (q >= 0.0f) {
+            /* 细化后过全部门限就停，预算留给别的候选没有意义。 */
+            best = order[k];
+            best_q = q;
+            break;
+        }
+    }
+
+    if (best < 0) {
+        /* 细化没命中（或预算外的候选）：统一评估一次。没被细化的候选按初步
+         * 验证的指标参与「离门限最近」上报，已细化但没过的同理。 */
+        for (int i = 0; i < cands.n; i++) {
+            const track_cand_t *cand = &cands.c[i];
+            const float q = cand_quality(cand, thr_score, thr_ncc, thr_hist);
+            if (q >= 0.0f) {
+                if (best < 0 || q > best_q) {
+                    best = i;
+                    best_q = q;
+                }
+                continue;
+            }
             /* 记下离门限最近的候选：三项里缺口最大的那项决定它差多远，
              * 这个值最大的最接近通过。列表是按对比度排的，c[0] 往往是背景
              * 边缘，拿它调门限等于盲调。 */
@@ -1096,11 +1199,6 @@ esp_err_t track_process(track_ctx_t *ctx, const uint8_t *rgb565, uint16_t w, uin
                 near = i;
                 near_margin = m;
             }
-            continue;
-        }
-        if (best < 0 || q > best_q) {
-            best = i;
-            best_q = q;
         }
     }
 
