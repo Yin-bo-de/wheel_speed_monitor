@@ -82,6 +82,7 @@ struct track_ctx_s {
     int           roi_x, roi_y, roi_w, roi_h;
     bool          roi_valid;
     uint16_t      roi_calls;       /* 本帧 cand_ncc_fast 命中 ROI 缓存的次数 */
+    uint16_t      zncc_calls;      /* 本帧 cand_ncc_fast + cand_ncc 调用次数 */
     track_clock_fn_t clock;        /* 可选的分阶段计时时钟，NULL 表示不测 */
     void             *clock_user;
 };
@@ -801,6 +802,9 @@ static inline int ncc_sample_pos(int base, int span, int idx, int limit)
  * 裁剪比例与模板一致（参考图中心 80%）。 */
 static float cand_ncc_fast(struct track_ctx_s *ctx, const uint8_t *rgb565, int x, int y, int w, int h)
 {
+    if (ctx->zncc_calls < 0xFFFFu) {
+        ctx->zncc_calls++;
+    }
     const int fw = (int)ctx->frame_w;
     const int fh = (int)ctx->frame_h;
     const int x0 = x + w / TRACK_CROP_DIV;
@@ -869,8 +873,11 @@ static float cand_ncc_fast(struct track_ctx_s *ctx, const uint8_t *rgb565, int x
 }
 
 /* 精确 ZNCC：拷进 patch 缓冲再面积平均到 24×24（与模板同一种重采样）。 */
-static float cand_ncc(const struct track_ctx_s *ctx, const uint8_t *rgb565, int x, int y, int w, int h)
+static float cand_ncc(struct track_ctx_s *ctx, const uint8_t *rgb565, int x, int y, int w, int h)
 {
+    if (ctx->zncc_calls < 0xFFFFu) {
+        ctx->zncc_calls++;
+    }
     int pw = 0;
     int ph = 0;
     copy_patch(ctx, rgb565, x, y, w, h, &pw, &ph);
@@ -1141,7 +1148,9 @@ static void refine_local(struct track_ctx_s *ctx, const uint8_t *rgb565, track_c
     roi_prepare(ctx, rgb565, cand, range, step);
     search_scale_pos(ctx, rgb565, cand, range, step);
     search_pos(ctx, rgb565, cand, 1, 1, true);
-    /* 尺度再走两轮：跟踪态里对比度常把框缩到 0.8 倍，一轮只够拉回 1.15 倍。 */
+    /* 尺度再走两轮：跟踪态里对比度常把框缩到 0.8 倍，一轮只够拉回 1.15 倍。
+     * M5-c 曾试过合并为单轮/去掉末尾精确收口，宽范围合成场景对拍出现框尺寸
+     * 最多差 6px、中心差 >1px、34px 目标漏锁等回归，故两项精简均已回退。 */
     search_scale(ctx, rgb565, cand, true);
     search_scale(ctx, rgb565, cand, true);
 
@@ -1337,7 +1346,9 @@ esp_err_t track_process(track_ctx_t *ctx, const uint8_t *rgb565, uint16_t w, uin
     out->prof_refine_us = 0;
     out->prof_refine_calls = 0;
     out->prof_roi_calls = 0;
+    out->prof_zncc_calls = 0;
     ctx->roi_calls = 0;
+    ctx->zncc_calls = 0;
 
     if (!ctx->has_ref || ctx->state == TRACK_STATE_IDLE) {
         out->state = TRACK_STATE_IDLE;
@@ -1600,5 +1611,6 @@ esp_err_t track_process(track_ctx_t *ctx, const uint8_t *rgb565, uint16_t w, uin
     out->vy = ctx->vy;
     out->lost_frames = ctx->lost_frames;
     out->prof_roi_calls = ctx->roi_calls;
+    out->prof_zncc_calls = ctx->zncc_calls;
     return ESP_OK;
 }

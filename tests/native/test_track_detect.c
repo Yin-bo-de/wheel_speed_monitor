@@ -1654,6 +1654,258 @@ static void test_contrast_fixed_point_matches_float(void)
     TEST_ASSERT_TRUE(pairs >= 10000);
 }
 
+/* 29. M5-c 精度基线：M5-c 试过「去掉 refine_local 末尾精确收口」与「search_scale
+ * 两轮合一轮」，宽范围 probe 对拍旧实现（v1.11.5）时出现框尺寸最多差 6px、
+ * 中心差 >1px、34px 目标在多数偏移位置从锁定变成漏锁等回归，两项精简已按
+ * 「不接受精度回退」回退，refine_local 恢复旧行为，仅保留 prof_zncc_calls
+ * 诊断字段。本用例在最终实现下把覆盖 probe 暴露过差异的位置固定下来逐帧对拍：
+ * 48px 静止 @(120,70)/(100,60)、48px 移动 @(40,40)、贴边 @(272,192)、
+ * 67px @(90,80)、34px @(90,80)/(88,80)/(100,80)、非方形 32x48 的 16x26/20x30。
+ * 容差：中心/宽高均 ≤0.01px——最终实现与旧实现逐帧实测差 0.000，基线按 3 位
+ * 小数录制（打印舍入 ≤0.0005），0.01px 只吸收舍入误差，任何可见偏移都会失败。
+ * prof_refine_calls 与 prof_zncc_calls 都必须与旧基线完全相等（调用数不下降
+ * 是精简回退后的预期，不是回归）。 */
+typedef struct {
+    uint8_t  state;           /* 旧基线 state */
+    float    cx, cy, w, h;    /* 旧基线逐帧框 */
+    uint16_t refine_calls;    /* 旧基线 prof_refine_calls */
+    uint16_t zncc_calls;      /* 旧基线 prof_zncc_calls（诊断字段口径） */
+} m5c_baseline_t;
+
+static void m5c_check_frame(const track_result_t *res, const m5c_baseline_t *exp,
+                            float *max_center, float *max_size)
+{
+    const float eps = 0.01f; /* 基线按 3 位小数录制，实测差 0.000 */
+    TEST_ASSERT_EQUAL_INT(exp->state, (int)res->state);
+    const float dc = fmaxf(fabsf(res->cx - exp->cx), fabsf(res->cy - exp->cy));
+    const float ds = fmaxf(fabsf(res->w - exp->w), fabsf(res->h - exp->h));
+    if (dc > *max_center) {
+        *max_center = dc;
+    }
+    if (ds > *max_size) {
+        *max_size = ds;
+    }
+    TEST_ASSERT_TRUE(dc <= eps);
+    TEST_ASSERT_TRUE(ds <= eps);
+    TEST_ASSERT_EQUAL_UINT32(exp->refine_calls, (uint32_t)res->prof_refine_calls);
+    TEST_ASSERT_EQUAL_UINT32(exp->zncc_calls, (uint32_t)res->prof_zncc_calls);
+}
+
+/* 静止场景：参考图只画一次，处理 base 长度帧。 */
+static void m5c_scene_static(const char *label, bool tall, int x, int y, int w, int h,
+                             const m5c_baseline_t *base, int n)
+{
+    fixture_t f;
+    if (tall) {
+        make_tall_ref(s_ref_tall, REF_TALL_W, REF_TALL_H);
+        fixture_init_with_ref(&f, s_ref_tall, REF_TALL_W, REF_TALL_H);
+    } else {
+        fixture_init(&f);
+    }
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_set_ref(f.ctx, &f.ref));
+    fill_bg();
+    if (tall) {
+        draw_ref_target(s_ref_tall, REF_TALL_W, REF_TALL_H, x, y, w, h);
+    } else {
+        draw_target(x, y, w, h);
+    }
+    track_result_t res;
+    float max_center = 0.0f;
+    float max_size = 0.0f;
+    uint16_t new_zncc = 0;
+    for (int i = 0; i < n; i++) {
+        process(&f, (uint32_t)i, 1000u + 33u * (uint32_t)i, &res);
+        m5c_check_frame(&res, &base[i], &max_center, &max_size);
+        new_zncc = res.prof_zncc_calls;
+    }
+    printf("M5-c baseline %-14s max center %.3f, max size %.3f, zncc %u -> %u\n",
+           label, max_center, max_size, (unsigned)base[0].zncc_calls, (unsigned)new_zncc);
+    fixture_free(&f);
+}
+
+/* 移动场景：前 3 帧静止锁定，之后每帧 +4/+2 重新绘制（与旧基线录制一致）。 */
+static void m5c_scene_moving(const char *label, int x0, int y0,
+                             const m5c_baseline_t *base, int n)
+{
+    fixture_t f;
+    fixture_init(&f);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_set_ref(f.ctx, &f.ref));
+    int x = x0;
+    int y = y0;
+    uint32_t now = 1000;
+    fill_bg();
+    draw_target(x, y, 48, 48);
+    track_result_t res;
+    float max_center = 0.0f;
+    float max_size = 0.0f;
+    uint16_t new_zncc = 0;
+    for (int i = 0; i < n; i++) {
+        if (i >= 3) {
+            x += 4;
+            y += 2;
+            fill_bg();
+            draw_target(x, y, 48, 48);
+        }
+        process(&f, (uint32_t)i, now, &res);
+        now += 33;
+        m5c_check_frame(&res, &base[i], &max_center, &max_size);
+        new_zncc = res.prof_zncc_calls;
+    }
+    printf("M5-c baseline %-14s max center %.3f, max size %.3f, zncc %u -> %u\n",
+           label, max_center, max_size, (unsigned)base[0].zncc_calls, (unsigned)new_zncc);
+    fixture_free(&f);
+}
+
+static void test_refine_accuracy_against_baseline(void)
+{
+    /* 旧基线（v1.11.5，改动前逐帧录制）：{ state, cx, cy, w, h, refine_calls,
+     * zncc_calls }；场景取自 probe 中暴露过回归的位置。 */
+
+    /* 48px 静止 @(120,70)：M5-c 精简版曾出现中心差 1.244。 */
+    static const m5c_baseline_t base_48_120_70[8] = {
+        { 1, 144.000f, 94.000f, 48.000f, 48.000f, 1, 150 },
+        { 1, 144.000f, 94.000f, 48.000f, 48.000f, 1, 150 },
+        { 2, 144.000f, 94.000f, 48.000f, 48.000f, 1, 150 },
+        { 2, 144.300f, 93.700f, 47.400f, 47.400f, 1, 150 },
+        { 2, 144.160f, 93.840f, 47.680f, 47.680f, 1, 150 },
+        { 2, 144.072f, 93.928f, 47.856f, 47.856f, 1, 150 },
+        { 2, 144.322f, 93.678f, 47.355f, 47.355f, 1, 150 },
+        { 2, 144.158f, 93.842f, 47.684f, 47.684f, 1, 150 },
+    };
+
+    /* 48px 静止 @(100,60)：单轮 search_scale 变体曾出现尺寸差 3。 */
+    static const m5c_baseline_t base_48_100_60[8] = {
+        { 1, 123.000f, 85.000f, 50.000f, 50.000f, 1, 150 },
+        { 1, 123.000f, 85.000f, 50.000f, 50.000f, 1, 150 },
+        { 2, 123.000f, 85.000f, 50.000f, 50.000f, 1, 150 },
+        { 2, 123.600f, 84.400f, 47.600f, 47.600f, 1, 150 },
+        { 2, 123.920f, 84.080f, 47.520f, 47.520f, 1, 150 },
+        { 2, 124.064f, 83.936f, 47.584f, 47.584f, 1, 150 },
+        { 2, 124.109f, 83.891f, 47.693f, 47.693f, 1, 150 },
+        { 2, 124.105f, 83.895f, 47.798f, 47.798f, 1, 150 },
+    };
+
+    /* 48px 移动 @ 起点 (40,40)，前 3 帧静止，之后每帧 +4/+2：精简版曾出现尺寸差 6。 */
+    static const m5c_baseline_t base_48_moving[11] = {
+        { 1, 60.000f, 64.000f, 46.000f, 46.000f, 1, 150 },
+        { 1, 60.000f, 64.000f, 46.000f, 46.000f, 1, 150 },
+        { 2, 60.000f, 64.000f, 46.000f, 46.000f, 1, 150 },
+        { 2, 64.800f, 65.200f, 47.200f, 47.200f, 1, 150 },
+        { 2, 69.760f, 67.040f, 47.840f, 47.840f, 1, 150 },
+        { 2, 73.992f, 69.768f, 49.328f, 49.328f, 1, 150 },
+        { 2, 78.886f, 71.706f, 47.658f, 47.658f, 1, 150 },
+        { 2, 83.467f, 73.740f, 47.858f, 47.858f, 1, 150 },
+        { 2, 87.206f, 76.405f, 49.166f, 49.166f, 1, 150 },
+        { 2, 91.660f, 78.190f, 47.457f, 47.457f, 1, 150 },
+        { 2, 95.910f, 80.066f, 47.681f, 47.681f, 1, 150 },
+    };
+
+    /* 贴边 48px @ (272,192) 右下角：精简版曾出现尺寸差 6、中心差 1.525。 */
+    static const m5c_baseline_t base_edge48[8] = {
+        { 1, 292.000f, 216.000f, 46.000f, 46.000f, 1, 150 },
+        { 1, 292.000f, 216.000f, 46.000f, 46.000f, 1, 150 },
+        { 2, 292.000f, 216.000f, 46.000f, 46.000f, 1, 150 },
+        { 2, 294.400f, 216.000f, 47.200f, 47.200f, 1, 150 },
+        { 2, 295.680f, 216.000f, 47.840f, 47.840f, 1, 150 },
+        { 2, 296.556f, 215.700f, 47.528f, 47.528f, 1, 150 },
+        { 2, 296.595f, 215.840f, 47.898f, 47.898f, 1, 150 },
+        { 2, 295.892f, 215.328f, 49.266f, 49.266f, 1, 150 },
+    };
+
+    /* 67px（1.4x）@ (90,80)：精简版曾出现中心差 1.060。 */
+    static const m5c_baseline_t base_67[8] = {
+        { 1, 124.000f, 114.000f, 68.000f, 68.000f, 1, 270 },
+        { 1, 124.000f, 114.000f, 68.000f, 68.000f, 1, 270 },
+        { 2, 124.000f, 114.000f, 68.000f, 68.000f, 1, 270 },
+        { 2, 122.200f, 114.000f, 64.400f, 64.400f, 1, 270 },
+        { 2, 124.840f, 114.000f, 63.680f, 63.680f, 1, 270 },
+        { 2, 122.128f, 114.000f, 62.256f, 62.256f, 1, 270 },
+        { 2, 120.618f, 114.000f, 61.635f, 61.635f, 1, 270 },
+        { 2, 119.890f, 114.000f, 61.460f, 61.460f, 1, 270 },
+    };
+
+    /* 34px（0.7x）@ (90,80)：精简版曾出现中心差 1.000（仍有锁）。 */
+    static const m5c_baseline_t base_34_90_80[8] = {
+        { 1, 106.000f, 98.000f, 32.000f, 32.000f, 1, 150 },
+        { 1, 106.000f, 98.000f, 32.000f, 32.000f, 1, 150 },
+        { 2, 106.000f, 98.000f, 32.000f, 32.000f, 1, 150 },
+        { 2, 106.000f, 98.000f, 32.000f, 32.000f, 1, 150 },
+        { 2, 106.000f, 98.000f, 32.000f, 32.000f, 1, 150 },
+        { 2, 106.000f, 98.000f, 32.000f, 32.000f, 1, 150 },
+        { 2, 106.000f, 98.000f, 32.000f, 32.000f, 1, 150 },
+        { 2, 106.000f, 98.000f, 32.000f, 32.000f, 1, 150 },
+    };
+
+    /* 34px @ (88,80) 偏移：只删精确收口的变体曾在这里漏锁（旧实现锁 16x16）。 */
+    static const m5c_baseline_t base_34_88_80[8] = {
+        { 1, 105.000f, 103.000f, 16.000f, 16.000f, 1, 150 },
+        { 1, 105.000f, 103.000f, 16.000f, 16.000f, 1, 150 },
+        { 2, 105.000f, 103.000f, 16.000f, 16.000f, 1, 150 },
+        { 2, 101.400f, 103.000f, 16.000f, 16.000f, 1, 150 },
+        { 2, 99.480f, 103.000f, 16.000f, 16.000f, 1, 150 },
+        { 2, 98.616f, 103.000f, 16.000f, 16.000f, 1, 150 },
+        { 2, 98.347f, 103.000f, 16.000f, 16.000f, 1, 150 },
+        { 2, 98.370f, 103.000f, 16.000f, 16.000f, 1, 150 },
+    };
+
+    /* 34px @ (100,80) 偏移：只删精确收口的变体曾在这里漏锁（旧实现锁 16x16）。 */
+    static const m5c_baseline_t base_34_100_80[8] = {
+        { 1, 117.000f, 103.000f, 16.000f, 16.000f, 1, 150 },
+        { 1, 117.000f, 103.000f, 16.000f, 16.000f, 1, 150 },
+        { 2, 117.000f, 103.000f, 16.000f, 16.000f, 1, 150 },
+        { 2, 113.400f, 103.000f, 16.000f, 16.000f, 1, 150 },
+        { 2, 111.480f, 103.000f, 16.000f, 16.000f, 1, 150 },
+        { 2, 110.616f, 103.000f, 16.000f, 16.000f, 1, 150 },
+        { 2, 110.347f, 103.000f, 16.000f, 16.000f, 1, 150 },
+        { 2, 110.370f, 103.000f, 16.000f, 16.000f, 1, 150 },
+    };
+
+    /* 非方形 32x48 目标 16x26 @ (100,60)。 */
+    static const m5c_baseline_t base_tall16x26[8] = {
+        { 1, 109.000f, 73.000f, 20.000f, 30.000f, 1, 150 },
+        { 1, 109.000f, 73.000f, 20.000f, 30.000f, 1, 150 },
+        { 2, 109.000f, 73.000f, 20.000f, 30.000f, 1, 150 },
+        { 2, 108.700f, 73.000f, 18.200f, 27.300f, 1, 150 },
+        { 2, 108.540f, 73.000f, 17.240f, 25.860f, 1, 150 },
+        { 2, 108.468f, 73.000f, 16.808f, 25.212f, 1, 150 },
+        { 2, 108.746f, 73.000f, 18.474f, 27.710f, 1, 150 },
+        { 2, 108.608f, 73.000f, 17.645f, 26.468f, 1, 150 },
+    };
+
+    /* 非方形 32x48 目标 20x30 @ (100,60)。 */
+    static const m5c_baseline_t base_tall20x30[8] = {
+        { 1, 110.000f, 75.500f, 22.000f, 33.000f, 1, 150 },
+        { 1, 110.000f, 75.500f, 22.000f, 33.000f, 1, 150 },
+        { 2, 110.000f, 75.500f, 22.000f, 33.000f, 1, 150 },
+        { 2, 110.300f, 75.200f, 21.400f, 32.100f, 1, 150 },
+        { 2, 110.460f, 75.040f, 21.080f, 31.620f, 1, 150 },
+        { 2, 110.532f, 74.968f, 20.936f, 31.404f, 1, 150 },
+        { 2, 110.554f, 74.946f, 20.891f, 31.337f, 1, 150 },
+        { 2, 110.552f, 74.948f, 20.895f, 31.343f, 1, 150 },
+    };
+
+    m5c_scene_static("48px 120,70", false, 120, 70, 48, 48, base_48_120_70, 8);
+    m5c_scene_static("48px 100,60", false, 100, 60, 48, 48, base_48_100_60, 8);
+    m5c_scene_moving("48px moving", 40, 40, base_48_moving, 11);
+    m5c_scene_static("edge 272,192", false, 272, 192, 48, 48, base_edge48, 8);
+    m5c_scene_static("67px 90,80", false, 90, 80, 67, 67, base_67, 8);
+    m5c_scene_static("34px 90,80", false, 90, 80, 34, 34, base_34_90_80, 8);
+    m5c_scene_static("34px 88,80", false, 88, 80, 34, 34, base_34_88_80, 8);
+    m5c_scene_static("34px 100,80", false, 100, 80, 34, 34, base_34_100_80, 8);
+    m5c_scene_static("tall 16x26", true, 100, 60, 16, 26, base_tall16x26, 8);
+    m5c_scene_static("tall 20x30", true, 100, 60, 20, 30, base_tall20x30, 8);
+
+    /* IDLE 提前返回时 prof_zncc_calls 必须清零，不能把上次残留带出去。 */
+    fixture_t idle;
+    fixture_init(&idle);
+    track_result_t res;
+    memset(&res, 0xFF, sizeof(res));
+    process(&idle, 0, 1000, &res);
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_IDLE, res.state);
+    TEST_ASSERT_EQUAL_UINT32(0, res.prof_zncc_calls);
+    fixture_free(&idle);
+}
+
 NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_idle_without_ref, "test_idle_without_ref", __LINE__);
     UnityDefaultTestRun(test_search_then_lock, "test_search_then_lock", __LINE__);
@@ -1682,4 +1934,5 @@ NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_zncc_int_matches_float_reference, "test_zncc_int_matches_float_reference", __LINE__);
     UnityDefaultTestRun(test_zncc_int_edge_cases, "test_zncc_int_edge_cases", __LINE__);
     UnityDefaultTestRun(test_contrast_fixed_point_matches_float, "test_contrast_fixed_point_matches_float", __LINE__);
+    UnityDefaultTestRun(test_refine_accuracy_against_baseline, "test_refine_accuracy_against_baseline", __LINE__);
 )

@@ -69,6 +69,9 @@ typedef struct {
     uint32_t      prof_refine_us;    /* refine_local 累计 */
     uint16_t      prof_refine_calls; /* 本帧 refine_local 调用次数（与时钟无关） */
     uint16_t      prof_roi_calls;    /* 本帧 cand_ncc_fast 命中 ROI 缓存的调用次数 */
+    /* 本帧 cand_ncc_fast + cand_ncc 调用次数（诊断/测试用，不含 verify_cand
+     * 内部的精确 ZNCC），用于量化细化阶段 ZNCC 调用数变化。 */
+    uint16_t      prof_zncc_calls;
 } track_result_t;
 
 typedef struct track_ctx_s track_ctx_t;   /* 不透明 */
