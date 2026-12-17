@@ -231,6 +231,7 @@ static void test_tracks_moving_target(void)
         now += 33;
         TEST_ASSERT_EQUAL_INT(TRACK_STATE_TRACK, res.state);
         TEST_ASSERT_TRUE(res.valid);
+        TEST_ASSERT_TRUE(res.w >= 16.0f);
         TEST_ASSERT_TRUE(res.vx > 0.0f);
         TEST_ASSERT_TRUE(res.vy > 0.0f);
         TEST_ASSERT_TRUE(fabsf(res.cx - (float)(x + 24)) <= 12.0f);
@@ -612,6 +613,117 @@ static void test_profiler_stage_times(void)
     fixture_free(&idle);
 }
 
+/* 非方形参考图（32x48，宽高比 2:3）：红底 + 两道水平白条 + 一道竖白条。 */
+#define REF_TALL_W 32
+#define REF_TALL_H 48
+#define REF_TALL_BYTES (REF_TALL_W * REF_TALL_H * 2)
+
+static uint8_t s_ref_tall[REF_TALL_BYTES];
+
+static void make_tall_ref(uint8_t *img, int rw, int rh)
+{
+    const int s1a = rh * 16 / 48;
+    const int s1b = rh * 20 / 48;
+    const int s2a = rh * 27 / 48;
+    const int s2b = rh * 31 / 48;
+    const int vxa = rw * 6 / 32;
+    const int vxb = rw * 11 / 32;
+    for (int y = 0; y < rh; y++) {
+        for (int x = 0; x < rw; x++) {
+            bool stripe = (y >= s1a && y < s1b) || (y >= s2a && y < s2b) ||
+                          (x >= vxa && x < vxb);
+            uint16_t px = stripe ? pack565(245, 245, 245) : pack565(215, 30, 30);
+            put_px(img, rw, x, y, px);
+        }
+    }
+}
+
+/* 把任意尺寸参考图最近邻缩放后画在 (x,y,w,h)。 */
+static void draw_ref_target(const uint8_t *ref, int rw, int rh, int x, int y, int w, int h)
+{
+    for (int j = 0; j < h; j++) {
+        for (int i = 0; i < w; i++) {
+            int sx = i * rw / w;
+            int sy = j * rh / h;
+            put_px(s_frame, FW, x + i, y + j, get_px(ref, rw, sx, sy));
+        }
+    }
+}
+
+static void fixture_init_with_ref(fixture_t *f, const uint8_t *img, int rw, int rh)
+{
+    size_t sz = track_ctx_size(FW, FH);
+    f->mem = malloc(sz);
+    TEST_ASSERT_NOT_NULL(f->mem);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_init(f->mem, sz, FW, FH, NULL));
+    f->ctx = (track_ctx_t *)f->mem;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_ref_build(img, (uint16_t)rw, (uint16_t)rh, &f->ref));
+}
+
+/* 14. 非方形目标静止跟踪 40 帧：框尺寸不漂移、宽度不跌破 min_box_px、
+ *     宽高比锚定参考图的 2:3（不再被候选自身的漂移比例逐帧放大）。 */
+static void test_nonsquare_static_scale_stable(void)
+{
+    const int sizes[2][2] = { { 16, 26 }, { 20, 30 } };
+    make_tall_ref(s_ref_tall, REF_TALL_W, REF_TALL_H);
+    for (int k = 0; k < 2; k++) {
+        fixture_t f;
+        fixture_init_with_ref(&f, s_ref_tall, REF_TALL_W, REF_TALL_H);
+        TEST_ASSERT_EQUAL_INT(ESP_OK, track_set_ref(f.ctx, &f.ref));
+        const float ref_aspect = f.ref.aspect;
+
+        uint32_t now = 1000;
+        track_result_t res;
+        fill_bg();
+        draw_ref_target(s_ref_tall, REF_TALL_W, REF_TALL_H, 100, 60, sizes[k][0], sizes[k][1]);
+        for (uint32_t i = 0; i < 3; i++) {
+            process(&f, i, now, &res);
+            now += 33;
+        }
+        TEST_ASSERT_EQUAL_INT(TRACK_STATE_TRACK, res.state);
+        const float w0 = res.w;
+        const float h0 = res.h;
+        float min_w = w0;
+        float max_w = w0;
+        float min_h = h0;
+        float max_h = h0;
+
+        for (uint32_t i = 0; i < 40; i++) {
+            process(&f, 10 + i, now, &res);
+            now += 33;
+            TEST_ASSERT_EQUAL_INT(TRACK_STATE_TRACK, res.state);
+            /* 宽度必须在配置的 [min_box_px, max_box_px] = [16,160] 内 */
+            TEST_ASSERT_TRUE(res.w >= 16.0f);
+            TEST_ASSERT_TRUE(res.w <= 160.0f);
+            /* 容差 0.10：允许半分辨率取整带来的 ±1px 偏差（2:3 比例下
+             * 16x24 取整误差约 0.04），但不能继承漂掉的目标比例。 */
+            TEST_ASSERT_TRUE(fabsf(res.w / res.h - ref_aspect) <= 0.10f);
+            if (res.w < min_w) {
+                min_w = res.w;
+            }
+            if (res.w > max_w) {
+                max_w = res.w;
+            }
+            if (res.h < min_h) {
+                min_h = res.h;
+            }
+            if (res.h > max_h) {
+                max_h = res.h;
+            }
+        }
+        printf("nonsquare static %dx%d: %.1fx%.1f -> %.1fx%.1f (range w %.1f..%.1f h %.1f..%.1f aspect %.3f)\n",
+               sizes[k][0], sizes[k][1], w0, h0, res.w, res.h, min_w, max_w, min_h, max_h,
+               res.w / res.h);
+        /* 40 帧内尺寸不能漂移（极差宽 ≤6px、高 ≤8px，只允许锁定后的
+         * 尺度收敛过渡）：旧实现宽夹在 16 时高会逐帧爬到 55。 */
+        TEST_ASSERT_TRUE(max_w - min_w <= 6.0f);
+        TEST_ASSERT_TRUE(max_h - min_h <= 8.0f);
+        TEST_ASSERT_FLOAT_WITHIN(4.0f, w0, res.w);
+        TEST_ASSERT_FLOAT_WITHIN(6.0f, h0, res.h);
+        fixture_free(&f);
+    }
+}
+
 /* 13. 细化预算：SEARCH 最多 2 个候选、TRACK/LOST 最多 1 个；
  *     预算内首个候选没过能落到下一个候选 */
 static void test_refine_budget(void)
@@ -672,4 +784,5 @@ NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_frame_budget, "test_frame_budget", __LINE__);
     UnityDefaultTestRun(test_profiler_stage_times, "test_profiler_stage_times", __LINE__);
     UnityDefaultTestRun(test_refine_budget, "test_refine_budget", __LINE__);
+    UnityDefaultTestRun(test_nonsquare_static_scale_stable, "test_nonsquare_static_scale_stable", __LINE__);
 )

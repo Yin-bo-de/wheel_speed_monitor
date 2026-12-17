@@ -72,6 +72,16 @@ static float s_take_yaw, s_take_pitch;
 static cfg_params_t *s_cfg;
 static SemaphoreHandle_t s_cfg_mutex;
 
+/* ctx 内存预分配：内部 SRAM 延迟低，积分图/粗扫/验证的读写都吃这块内存，
+ * 能塞进内部就塞。启动时（httpd/相机起来之前）预分配一次，ctx_rebuild
+ * 直接接手所有权；放不下或尺寸不符才释放并退回常规分配路径。 */
+static void *s_ctx_prealloc;
+static size_t s_ctx_prealloc_size;
+
+/* 追踪档固定 QVGA（bench_cam 强制），预分配按这个尺寸算 */
+#define TRACK_CTX_PREALLOC_W 320u
+#define TRACK_CTX_PREALLOC_H 240u
+
 static uint32_t now_ms(void)
 {
     return xTaskGetTickCount() * portTICK_PERIOD_MS;
@@ -355,8 +365,9 @@ bool bench_track_ref_jpeg(const uint8_t **jpg, size_t *len)
 
 /* ---- ctx ---- */
 
-/* 帧尺寸变了就按新尺寸重开 ctx：内存放 PSRAM（320×240 约 84KB），
- * 旧块先放掉再分配，避免两代 ctx 同时占着。 */
+/* 帧尺寸变了就按新尺寸重开 ctx（320×240 约 84KB），旧块先放掉再分配，
+ * 避免两代 ctx 同时占着。优先吃启动时预分配的内部 SRAM 块，其次现试内部堆，
+ * 都不行才回退 PSRAM。 */
 static bool ctx_rebuild(void **mem, track_ctx_t **ctx, uint16_t w, uint16_t h,
                         const track_cfg_t *cfg)
 {
@@ -369,7 +380,28 @@ static bool ctx_rebuild(void **mem, track_ctx_t **ctx, uint16_t w, uint16_t h,
         *mem = NULL;
         *ctx = NULL;
     }
-    void *m = heap_caps_malloc(need, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    void *m = NULL;
+    bool internal = false;
+    if (s_ctx_prealloc != NULL && need <= s_ctx_prealloc_size) {
+        /* 预分配块够用：所有权转给 ctx，释放统一走 heap_caps_free */
+        m = s_ctx_prealloc;
+        s_ctx_prealloc = NULL;
+        s_ctx_prealloc_size = 0;
+        internal = true;
+    } else {
+        if (s_ctx_prealloc != NULL) {
+            /* 实际帧尺寸超出预分配（不应发生，追踪档固定 QVGA）：块用不上，还回内部堆 */
+            heap_caps_free(s_ctx_prealloc);
+            s_ctx_prealloc = NULL;
+            s_ctx_prealloc_size = 0;
+        }
+        m = heap_caps_malloc(need, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (m != NULL) {
+            internal = true;
+        } else {
+            m = heap_caps_malloc(need, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        }
+    }
     if (m == NULL) {
         ESP_LOGE(TAG, "track ctx 分配失败 (%u B)", (unsigned)need);
         return false;
@@ -382,7 +414,13 @@ static bool ctx_rebuild(void **mem, track_ctx_t **ctx, uint16_t w, uint16_t h,
     *mem = m;
     *ctx = (track_ctx_t *)m;
     track_set_clock(*ctx, track_clock_us, NULL);
-    ESP_LOGI(TAG, "track ctx %ux%u (%u B PSRAM)", (unsigned)w, (unsigned)h, (unsigned)need);
+    if (internal) {
+        ESP_LOGI(TAG, "track ctx %ux%u (%u B INTERNAL)", (unsigned)w, (unsigned)h,
+                 (unsigned)need);
+    } else {
+        ESP_LOGI(TAG, "track ctx %ux%u (%u B PSRAM, internal alloc failed)", (unsigned)w,
+                 (unsigned)h, (unsigned)need);
+    }
     return true;
 }
 
@@ -419,6 +457,7 @@ static void track_task(void *arg)
     uint64_t stat_coarse_sum = 0;
     uint64_t stat_verify_sum = 0;
     uint64_t stat_refine_sum = 0;
+    uint64_t stat_refine_calls_sum = 0;
     uint64_t stat_int_free_sum = 0;
     uint64_t stat_int_largest_sum = 0;
     uint64_t stat_psram_free_sum = 0;
@@ -484,6 +523,7 @@ static void track_task(void *arg)
             stat_coarse_sum = 0;
             stat_verify_sum = 0;
             stat_refine_sum = 0;
+            stat_refine_calls_sum = 0;
             stat_int_free_sum = 0;
             stat_int_largest_sum = 0;
             stat_psram_free_sum = 0;
@@ -565,10 +605,12 @@ static void track_task(void *arg)
             fps_t0 = t;
         }
 
-        /* 5 秒一行：loop 是检测循环帧率，proc 是 track_process 单帧耗时，
-         * enc 是发布任务最近一次预览编码耗时，drops 是槽忙丢掉的采集帧。
-         * 分阶段耗时与堆余量按窗口取平均，用来判断 PSRAM 访问是否真是耗时
-         * 大头，以及内部 SRAM 还有多少余量可给工作缓冲。 */
+        /* 5 秒日志拆两行：串口单行太长会被截断（真机上 psram_free、int_largest
+         * 的后半截就丢过）。第一行是检测循环主状态：loop 是检测循环帧率，proc
+         * 是 track_process 单帧耗时，enc 是发布任务最近一次预览编码耗时，
+         * drops 是槽忙丢掉的采集帧。第二行是分阶段耗时与堆余量窗口平均，用来
+         * 判断 PSRAM 访问是否真是耗时大头，以及内部 SRAM 还有多少余量可给工作
+         * 缓冲；refine_n 是每帧 refine_local 平均调用次数。 */
         stat_frames++;
         stat_proc_sum += proc_us;
         if (proc_us > stat_proc_max) {
@@ -578,6 +620,7 @@ static void track_task(void *arg)
         stat_coarse_sum += res.prof_coarse_us;
         stat_verify_sum += res.prof_verify_us;
         stat_refine_sum += res.prof_refine_us;
+        stat_refine_calls_sum += res.prof_refine_calls;
         stat_int_free_sum += heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
         stat_int_largest_sum += heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
         stat_psram_free_sum += heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
@@ -586,19 +629,21 @@ static void track_task(void *arg)
             const double inv_frames = 1.0 / (double)stat_frames;
             ESP_LOGI(TAG,
                      "track 5s: loop=%.1ffps proc avg=%.1fms max=%.1fms enc=%.1fms "
-                     "state=%d score/ncc/hist=%.2f/%.2f/%.2f box=%.0fx%.0f drops=%lu "
-                     "integ=%.1fms coarse=%.1fms verify=%.1fms refine=%.1fms "
-                     "int_free=%u int_largest=%u psram_free=%u",
+                     "state=%d score/ncc/hist=%.2f/%.2f/%.2f box=%.0fx%.0f drops=%lu",
                      (float)stat_frames * 1000.0f / (float)(t - stat_t0),
                      (double)stat_proc_sum / (double)stat_frames / 1000.0,
                      (double)stat_proc_max / 1000.0,
                      (double)bench_cam_track_encode_us() / 1000.0,
                      (int)res.state, (double)res.score, (double)res.ncc, (double)res.hist,
-                     (double)res.w, (double)res.h, (unsigned long)drops,
+                     (double)res.w, (double)res.h, (unsigned long)drops);
+            ESP_LOGI(TAG,
+                     "track 5s mem: integ=%.1fms coarse=%.1fms verify=%.1fms refine=%.1fms "
+                     "refine_n=%.1f int_free=%u int_largest=%u psram_free=%u",
                      (double)stat_integ_sum * inv_frames / 1000.0,
                      (double)stat_coarse_sum * inv_frames / 1000.0,
                      (double)stat_verify_sum * inv_frames / 1000.0,
                      (double)stat_refine_sum * inv_frames / 1000.0,
+                     (double)stat_refine_calls_sum * inv_frames,
                      (unsigned)(stat_int_free_sum / (uint64_t)stat_frames),
                      (unsigned)(stat_int_largest_sum / (uint64_t)stat_frames),
                      (unsigned)(stat_psram_free_sum / (uint64_t)stat_frames));
@@ -610,6 +655,7 @@ static void track_task(void *arg)
             stat_coarse_sum = 0;
             stat_verify_sum = 0;
             stat_refine_sum = 0;
+            stat_refine_calls_sum = 0;
             stat_int_free_sum = 0;
             stat_int_largest_sum = 0;
             stat_psram_free_sum = 0;
@@ -629,6 +675,21 @@ esp_err_t bench_track_start(cfg_params_t *cfg, SemaphoreHandle_t cfg_mutex)
     }
     s_cfg = cfg;
     s_cfg_mutex = cfg_mutex;
+    /* 此时 WiFi 刚起、httpd 还没起，内部 SRAM 相对宽裕：预分配 ctx 块争取放进内部。
+     * 失败或不支持该尺寸都不算错误，ctx_rebuild 会退回常规分配路径。 */
+    size_t prealloc_need =
+        track_ctx_size((uint16_t)TRACK_CTX_PREALLOC_W, (uint16_t)TRACK_CTX_PREALLOC_H);
+    if (prealloc_need > 0) {
+        s_ctx_prealloc = heap_caps_malloc(prealloc_need, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (s_ctx_prealloc != NULL) {
+            s_ctx_prealloc_size = prealloc_need;
+        }
+    }
+    ESP_LOGI(TAG, "track ctx prealloc %ux%u (%u B) %s int_free=%u int_largest=%u",
+             TRACK_CTX_PREALLOC_W, TRACK_CTX_PREALLOC_H, (unsigned)prealloc_need,
+             s_ctx_prealloc != NULL ? "ok" : (prealloc_need > 0 ? "failed" : "skipped"),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     /* 栈 8192：track_process / track_ref_build 的大数组在栈上（fmt2jpg 走堆） */
     BaseType_t ok = xTaskCreatePinnedToCore(track_task, "track", WHEEL_TRACK_STACK, NULL,
                                             WHEEL_TRACK_PRIO, NULL, WHEEL_TRACK_CORE);

@@ -688,6 +688,7 @@ const TRK_WORK_MAX = 2048;   /* 裁剪中间画布长边上限：原图直接画
 const TRK_STATE_TEXT = { idle: "空闲", search: "搜索中", track: "已锁定", lost: "丢失" };
 const TRK_STATE_CLASS = { idle: "idle", search: "search", track: "track", lost: "lost" };
 let trkImg = null, trkImgUrl = null;   /* 已解码的选图与它的 object URL */
+let trkImgRot = 0;                     /* 裁剪源相对相机原始帧已顺时针转过的角度（显示用） */
 let trkLoadGen = 0;                    /* 换图代数：异步取快照/解码回来时核对，防止旧请求覆盖新图 */
 let trkSel = null;                     /* 选框，源图像素坐标 */
 let trkDrag = null;                    /* 进行中的拖拽 */
@@ -1807,12 +1808,62 @@ function trkCropPixels(img, sel, w, h) {
   return octx.getImageData(0, 0, w, h).data;
 }
 
+/* 裁剪源可能是 Image（本地选图）或离屏 canvas（设备快照旋转后）；
+ * canvas 没有 naturalWidth/naturalHeight，统一走这两个 helper。 */
+function trkImgW(img) { return img.naturalWidth || img.width || 0; }
+function trkImgH(img) { return img.naturalHeight || img.height || 0; }
+
+/* 把图像按预览同向（CSS rotate 正方向 = 顺时针）画到离屏 canvas；
+ * 90/270 交换宽高。deg 为 0 时原样返回，避免多余拷贝。 */
+function trkRotateToCanvas(src, deg) {
+  deg = camNormalizeRotation(deg);
+  if (!deg) return src;
+  const sw = trkImgW(src), sh = trkImgH(src);
+  const swap = deg % 180 !== 0;
+  const cv = document.createElement("canvas");
+  cv.width = swap ? sh : sw;
+  cv.height = swap ? sw : sh;
+  const ctx = cv.getContext("2d");
+  ctx.translate(cv.width / 2, cv.height / 2);
+  ctx.rotate(deg * Math.PI / 180);
+  ctx.drawImage(src, -sw / 2, -sh / 2, sw, sh);
+  return cv;
+}
+
+/* 上传前把裁剪出的 RGBA 顺时针转 deg 回相机方向；90/270 交换宽高 */
+function trkRotateRgba(rgba, w, h, deg) {
+  deg = camNormalizeRotation(deg);
+  if (!deg) return { rgba, w, h };
+  const out = new Uint8ClampedArray(rgba.length);
+  const n = rgba.length >> 2;
+  if (deg === 180) {
+    for (let p = 0; p < n; p++) {
+      const si = p * 4, di = (n - 1 - p) * 4;
+      out[di] = rgba[si]; out[di + 1] = rgba[si + 1];
+      out[di + 2] = rgba[si + 2]; out[di + 3] = rgba[si + 3];
+    }
+    return { rgba: out, w, h };
+  }
+  const nw = h, nh = w;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const dx = deg === 90 ? h - 1 - y : y;
+      const dy = deg === 90 ? x : w - 1 - x;
+      const si = (y * w + x) * 4, di = (dy * nw + dx) * 4;
+      out[di] = rgba[si]; out[di + 1] = rgba[si + 1];
+      out[di + 2] = rgba[si + 2]; out[di + 3] = rgba[si + 3];
+    }
+  }
+  return { rgba: out, w: nw, h: nh };
+}
+
 function trkFitCanvas() {
   const cv = $("trk-canvas");
   if (!trkImg) { cv.width = 320; cv.height = 240; return; }
-  const k = Math.min(1, TRK_VIEW_MAX / Math.max(trkImg.naturalWidth, trkImg.naturalHeight));
-  cv.width = Math.max(1, Math.round(trkImg.naturalWidth * k));
-  cv.height = Math.max(1, Math.round(trkImg.naturalHeight * k));
+  const iw = trkImgW(trkImg), ih = trkImgH(trkImg);
+  const k = Math.min(1, TRK_VIEW_MAX / Math.max(iw, ih));
+  cv.width = Math.max(1, Math.round(iw * k));
+  cv.height = Math.max(1, Math.round(ih * k));
 }
 
 function trkDrawCanvas() {
@@ -1832,7 +1883,7 @@ function trkDrawCanvas() {
   ctx.drawImage(trkImg, 0, 0, W, H);
   if (!trkSel) return;
   /* 选框按画布像素画；线宽换算回屏幕像素，容器宽度变化后粗细不变 */
-  const kx = W / trkImg.naturalWidth, ky = H / trkImg.naturalHeight;
+  const kx = W / trkImgW(trkImg), ky = H / trkImgH(trkImg);
   const px = W / Math.max(1, cv.clientWidth || W);
   const x = trkSel.x * kx, y = trkSel.y * ky, w = trkSel.w * kx, h = trkSel.h * ky;
   ctx.fillStyle = "rgba(0,0,0,0.5)";
@@ -1850,9 +1901,10 @@ function trkDrawCanvas() {
 function trkPoint(e) {
   const r = $("trk-canvas").getBoundingClientRect();
   const t = (e.touches && e.touches[0]) || (e.changedTouches && e.changedTouches[0]) || e;
+  const iw = trkImgW(trkImg), ih = trkImgH(trkImg);
   return {
-    x: trkClamp((t.clientX - r.left) / (r.width || 1) * trkImg.naturalWidth, 0, trkImg.naturalWidth),
-    y: trkClamp((t.clientY - r.top) / (r.height || 1) * trkImg.naturalHeight, 0, trkImg.naturalHeight),
+    x: trkClamp((t.clientX - r.left) / (r.width || 1) * iw, 0, iw),
+    y: trkClamp((t.clientY - r.top) / (r.height || 1) * ih, 0, ih),
   };
 }
 
@@ -1869,7 +1921,7 @@ function trkDragStart(pt) {
 function trkDragMove(pt) {
   const d = trkDrag;
   if (!d || !trkImg) return;
-  const iw = trkImg.naturalWidth, ih = trkImg.naturalHeight;
+  const iw = trkImgW(trkImg), ih = trkImgH(trkImg);
   if (d.mode === "move") {
     trkSel = {
       x: trkClamp(pt.x - d.ox, 0, Math.max(0, iw - d.sel.w)),
@@ -1893,14 +1945,14 @@ function trkDragEnd() {
 
 /* 默认给一个居中的六成选框：先看到框在哪，再去拖 */
 function trkResetSel() {
-  const iw = trkImg.naturalWidth, ih = trkImg.naturalHeight;
+  const iw = trkImgW(trkImg), ih = trkImgH(trkImg);
   const w = Math.max(1, Math.round(iw * 0.6)), h = Math.max(1, Math.round(ih * 0.6));
   trkSel = { x: Math.round((iw - w) / 2), y: Math.round((ih - h) / 2), w, h };
 }
 
 function trkSelAll() {
   if (!trkImg) return;
-  trkSel = { x: 0, y: 0, w: trkImg.naturalWidth, h: trkImg.naturalHeight };
+  trkSel = { x: 0, y: 0, w: trkImgW(trkImg), h: trkImgH(trkImg) };
   trkDrawCanvas();
 }
 
@@ -1908,6 +1960,7 @@ function trkOnFile() {
   const f = $("trk-file").files[0];
   trkLoadGen++;
   trkImg = null; trkSel = null; trkDrag = null;
+  trkImgRot = 0;   /* 本地选图本身就是用户看到的方向，上传无需转回 */
   if (trkImgUrl) { URL.revokeObjectURL(trkImgUrl); trkImgUrl = null; }
   trkFitCanvas();
   trkDrawCanvas();
@@ -1998,12 +2051,16 @@ async function trkSnap() {
     const img = new Image();
     img.onload = () => {
       if (trkImgUrl !== url) return;   /* 解码期间又换了图 */
-      trkImg = img;
+      /* 快照是相机原始方向，按预览同样的旋转显示才方便框选；
+       * 记录旋转角，上传前再转回相机方向（检测吃的是原始帧）。 */
+      trkImgRot = camNormalizeRotation(camRotation);
+      trkImg = trkRotateToCanvas(img, trkImgRot);
       trkResetSel();
       trkFitCanvas();
       trkDrawCanvas();
       trkUpdateButtons();
-      trkSetMsg(`已载入设备画面 ${img.naturalWidth}×${img.naturalHeight}，` +
+      trkSetMsg(`已载入设备画面 ${trkImgW(trkImg)}×${trkImgH(trkImg)}，` +
+        (trkImgRot ? `已按预览旋转 ${trkImgRot}° 显示，` : "") +
         "拖动调整选框（目标尽量裁紧）后点「上传为参考图」");
     };
     img.onerror = () => {
@@ -2036,12 +2093,18 @@ async function trkUpload() {
   if (!trkImg || !trkSel || trkBusy) return;
   const sel = { x: trkSel.x, y: trkSel.y, w: trkSel.w, h: trkSel.h };
   const { w, h, distorted } = trkTargetSize(sel.w, sel.h);
+  /* 裁剪源若为显示方向旋转过的设备快照，需转回相机原始方向再上传 */
+  const backDeg = (360 - camNormalizeRotation(trkImgRot)) % 360;
   trkBusy = true;
   trkUpdateButtons();
-  trkSetMsg(`正在上传 ${w}×${h}（${w * h * 2} 字节）…`);
+  const uploadW = backDeg % 180 !== 0 ? h : w;
+  const uploadH = backDeg % 180 !== 0 ? w : h;
+  trkSetMsg(`正在上传 ${uploadW}×${uploadH}（${uploadW * uploadH * 2} 字节）…`);
   try {
-    const body = trkToRgb565(trkCropPixels(trkImg, sel, w, h));
-    const r = await fetch(`/api/track/ref?w=${w}&h=${h}`, {
+    const cropped = trkCropPixels(trkImg, sel, w, h);
+    const back = trkRotateRgba(cropped, w, h, backDeg);
+    const body = trkToRgb565(back.rgba);
+    const r = await fetch(`/api/track/ref?w=${back.w}&h=${back.h}`, {
       method: "POST",
       headers: { "Content-Type": "application/octet-stream" },
       body,
@@ -2053,7 +2116,7 @@ async function trkUpload() {
     if (!r.ok) {
       trkSetMsg(`上传失败：HTTP ${r.status}` + (j && j.err ? `（${j.err}）` : ""), "err");
     } else if (j && j.ok) {
-      trkSetMsg(`参考图已上传：${j.w ?? w}×${j.h ?? h}，distinct ${fmt(j.distinct, 2)}` +
+      trkSetMsg(`参考图已上传：${j.w ?? back.w}×${j.h ?? back.h}，distinct ${fmt(j.distinct, 2)}` +
         (distorted ? "（选框比例太极端，尺寸已夹到 16–96，比例略有变形）" : ""), "ok");
       trkRefRefresh();
     } else {

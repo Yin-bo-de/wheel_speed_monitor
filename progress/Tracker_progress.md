@@ -125,6 +125,16 @@ state 2 -> 3: score=0.20 ncc=0.50 hist=0.02 box=10x10
 - **W4 前端**：物体跟随页加「从设备画面取参考图」按钮（`/cam/snapshot`，503 按 1200/2200ms 重试），与本地选图共用裁剪上传流程，并用换图代数防止旧快照覆盖新图；提示补「目标占 40–60px 以上、参考图裁紧」。
 - 宿主机单测 17/17 通过（`track_detect` 新增 `test_profiler_stage_times`、`test_refine_budget`，13 个用例）；`idf.py build` 零告警，版本 1.10.0。真机效果待烧录后看 5 秒日志的新字段与锁定表现。
 
+### 12. 真机验证后的修复与 M1a（v1.10.1，待真机验证）
+
+v1.10.0 真机日志：提速达标（proc avg 43–73ms、loop/send 7.9fps、drops 0）；阶段耗时 integ≈12ms、coarse 19–35ms、verify 2–3ms、refine 15–48ms；内部 SRAM free 115–132KB。hist 升到 0.39–0.62（设备快照参考图有效），但日志暴露两个框尺寸 bug：宽跌到 16 以下（9x37、6x30）与非方形目标尺度棘轮（16x26 一路涨到 16x55）。
+
+- **框尺寸统一夹取**：`box_size_clamp` 把宽夹进 [min,max]、高按 `ctx->ref.aspect` 推导（参考图比例作锚点）；`box_clamp_cand` 用于 `refine_local` 末尾和兜底分支里未细化的候选；`filter_clamp_state` 在 `filter_update` 三条路径末尾夹平滑状态并清掉把框继续顶出边界的尺寸速度；`search_local` 的 base 下限 8 按比例整体放缩。新增 `test_nonsquare_static_scale_stable`（参考 32x48、目标 16x26/20x30 跑 40 帧；在旧代码上可复现失败）。
+- **前端参考图旋转**：`trkSnap` 取到的设备快照按预览 `camRotation` 旋转后显示/框选（`trkRotateToCanvas`，`trkImgW/H` 兼容 canvas），上传前按 `-camRotation` 转回相机原始方向（`trkRotateRgba`，90/270 交换宽高）；本地选图 `trkImgRot=0` 行为不变。
+- **M1a ctx 进内部 SRAM**：`bench_track_start` 预分配 `track_ctx_size(320,240)` 到 `MALLOC_CAP_INTERNAL`（失败回退 PSRAM），`ctx_rebuild` 优先接手预分配块或现试内部堆，日志标注 `INTERNAL`/`PSRAM` 及分配时的 int_free/int_largest。
+- **5 秒日志拆两行**：`track 5s:` 主状态 + `track 5s mem:` 阶段耗时/堆余量/`refine_n`（每帧平均细化次数），避免串口 ~200 字符截断。
+- 宿主机单测 17/17（tracker 14 个用例）；`idf.py build` 零告警，版本 1.10.1。待真机确认：预分配是否成功、ctx 是否落在 INTERNAL、integ/coarse/refine 耗时变化、框尺寸是否稳定在 [min,max]。
+
 ---
 
 ## 三、验证状态

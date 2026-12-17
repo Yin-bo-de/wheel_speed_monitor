@@ -119,6 +119,70 @@ static bool layout_calc(uint16_t w, uint16_t h, track_layout_t *lo)
     return true;
 }
 
+/* 统一的框尺寸规则：宽夹进 [min_box_px, max_box_px]，高按参考图宽高比
+ * 推出并夹到 [2, frame_h]。以参考图比例作锚点——search_global 生成候选
+ * 时用的就是它；若沿用候选自己漂掉的比例，半分辨率取整误差会被逐帧放大
+ * （真机日志 16x26 一路爬到 16x55）。 */
+static void box_size_clamp(const struct track_ctx_s *ctx, float in_w, float *out_w, float *out_h)
+{
+    float w = in_w;
+    if (w < (float)ctx->cfg.min_box_px) {
+        w = (float)ctx->cfg.min_box_px;
+    } else if (w > (float)ctx->cfg.max_box_px) {
+        w = (float)ctx->cfg.max_box_px;
+    }
+    float h = w / ctx->ref.aspect;
+    if (h < 2.0f) {
+        h = 2.0f;
+    } else if (h > (float)ctx->frame_h) {
+        h = (float)ctx->frame_h;
+    }
+    *out_w = w;
+    *out_h = h;
+}
+
+/* 候选框用同一套规则夹取：保持中心不动，左上角夹回画面内。 */
+static void box_clamp_cand(const struct track_ctx_s *ctx, track_cand_t *cand)
+{
+    if (cand->bw <= 0 || cand->bh <= 0) {
+        return;
+    }
+    float fw = 0.0f;
+    float fh = 0.0f;
+    box_size_clamp(ctx, (float)cand->bw, &fw, &fh);
+    const int nw = (int)(fw + 0.5f);
+    int nh = (int)(fh + 0.5f);
+    if (nh < 2) {
+        nh = 2;
+    } else if (nh > (int)ctx->frame_h) {
+        nh = (int)ctx->frame_h;
+    }
+    const int cx = (int)cand->x + (int)cand->bw / 2;
+    const int cy = (int)cand->y + (int)cand->bh / 2;
+    int nx = cx - nw / 2;
+    int ny = cy - nh / 2;
+    if (nx < 0) {
+        nx = 0;
+    } else if (nx > (int)ctx->frame_w - nw) {
+        nx = (int)ctx->frame_w - nw;
+    }
+    if (nx < 0) {
+        nx = 0;
+    }
+    if (ny < 0) {
+        ny = 0;
+    } else if (ny > (int)ctx->frame_h - nh) {
+        ny = (int)ctx->frame_h - nh;
+    }
+    if (ny < 0) {
+        ny = 0;
+    }
+    cand->x = (int16_t)nx;
+    cand->y = (int16_t)ny;
+    cand->bw = (int16_t)nw;
+    cand->bh = (int16_t)nh;
+}
+
 void track_default_cfg(track_cfg_t *cfg)
 {
     if (cfg == NULL) {
@@ -442,10 +506,16 @@ static void search_local(const struct track_ctx_s *ctx, float pcx, float pcy, tr
 {
     float base_w = ctx->bw;
     float base_h = ctx->bh;
-    if (base_w < 8.0f) {
+    /* 下限 8 必须按比例一起抬：只抬一个轴会改掉宽高比，粗扫候选跟着漂。 */
+    if (base_w > 0.0f && base_h > 0.0f) {
+        const float min_side = (base_w < base_h) ? base_w : base_h;
+        if (min_side < 8.0f) {
+            const float s = 8.0f / min_side;
+            base_w *= s;
+            base_h *= s;
+        }
+    } else {
         base_w = 8.0f;
-    }
-    if (base_h < 8.0f) {
         base_h = 8.0f;
     }
 
@@ -930,42 +1000,8 @@ static void refine_local(const struct track_ctx_s *ctx, const uint8_t *rgb565, t
 
     /* 细化不能越过配置的框尺寸范围：粗扫最小只到 min_box_px，细化却能把框
      * 缩到 7px（真机日志），此时 24×24 模板是从 7px 上采样出来的，颜色直方图
-     * 也只剩背景，锁不住。按宽高比一起夹回 [min,max]，保持中心不动。 */
-    const int w_old = cand->bw;
-    const int h_old = cand->bh;
-    if (w_old > 0 && h_old > 0) {
-        int limit = w_old;
-        if (w_old < (int)ctx->cfg.min_box_px) {
-            limit = (int)ctx->cfg.min_box_px;
-        } else if (w_old > (int)ctx->cfg.max_box_px) {
-            limit = (int)ctx->cfg.max_box_px;
-        }
-        if (limit != w_old) {
-            int h = (int)((float)h_old * (float)limit / (float)w_old + 0.5f);
-            if (h < 2) {
-                h = 2;
-            }
-            if (h > (int)ctx->frame_h) {
-                h = (int)ctx->frame_h;
-            }
-            const int ncx = (int)cand->x + w_old / 2;
-            const int ncy = (int)cand->y + h_old / 2;
-            cand->x = (int16_t)(ncx - limit / 2);
-            cand->y = (int16_t)(ncy - h / 2);
-            if (cand->x < 0) {
-                cand->x = 0;
-            } else if (cand->x > (int)ctx->frame_w - limit) {
-                cand->x = (int16_t)((int)ctx->frame_w - limit);
-            }
-            if (cand->y < 0) {
-                cand->y = 0;
-            } else if (cand->y > (int)ctx->frame_h - h) {
-                cand->y = (int16_t)((int)ctx->frame_h - h);
-            }
-            cand->bw = (int16_t)limit;
-            cand->bh = (int16_t)h;
-        }
-    }
+     * 也只剩背景，锁不住。统一按参考图宽高比夹回 [min,max]，保持中心不动。 */
+    box_clamp_cand(ctx, cand);
 
     /* 廉价采样差半个像素，用精确版再收一次口。 */
     cand->ncc = cand_ncc(ctx, rgb565, cand->x, cand->y, cand->bw, cand->bh);
@@ -1011,9 +1047,42 @@ static int cands_rank(const track_cands_t *cands, float thr_score, int *order)
     return n;
 }
 
+/* 状态级夹取：保持 cx/cy 不动，只把平滑后的尺寸用统一规则夹回范围。
+ * 尺寸被夹动时，把继续把状态顶出边界的那个方向的速度清零，避免下一帧
+ * 外推又把它带出界外。 */
+static void filter_clamp_state(struct track_ctx_s *ctx)
+{
+    const float w_old = ctx->bw;
+    const float h_old = ctx->bh;
+    float w = w_old;
+    float h = h_old;
+    box_size_clamp(ctx, w_old, &w, &h);
+    if (w > w_old) {
+        if (ctx->vw < 0.0f) {
+            ctx->vw = 0.0f;
+        }
+    } else if (w < w_old) {
+        if (ctx->vw > 0.0f) {
+            ctx->vw = 0.0f;
+        }
+    }
+    if (h > h_old) {
+        if (ctx->vh < 0.0f) {
+            ctx->vh = 0.0f;
+        }
+    } else if (h < h_old) {
+        if (ctx->vh > 0.0f) {
+            ctx->vh = 0.0f;
+        }
+    }
+    ctx->bw = w;
+    ctx->bh = h;
+}
+
 /* α-β 滤波：预测 → 与测量比 → 修位置和速度。尺寸也走同一套，免得框大小
  * 跟着逐帧测量抖。dt 不可信时不外推、直接取测量并清零速度，否则旧速度会
- * 被带到下一帧，框直接飞出去。 */
+ * 被带到下一帧，框直接飞出去。三条写入路径最后都过一遍状态夹取：测量框
+ * 虽然夹过，但外推或残差仍可能把平滑状态拖到 min/max 之外。 */
 static void filter_update(struct track_ctx_s *ctx, float mx, float my, float mw, float mh, uint32_t now_ms)
 {
     if (!ctx->f_init) {
@@ -1024,6 +1093,7 @@ static void filter_update(struct track_ctx_s *ctx, float mx, float my, float mw,
         ctx->vx = ctx->vy = ctx->vw = ctx->vh = 0.0f;
         ctx->last_ms = now_ms;
         ctx->f_init = true;
+        filter_clamp_state(ctx);
         return;
     }
 
@@ -1035,6 +1105,7 @@ static void filter_update(struct track_ctx_s *ctx, float mx, float my, float mw,
         ctx->bw = mw;
         ctx->bh = mh;
         ctx->vx = ctx->vy = ctx->vw = ctx->vh = 0.0f;
+        filter_clamp_state(ctx);
         return;
     }
 
@@ -1057,6 +1128,7 @@ static void filter_update(struct track_ctx_s *ctx, float mx, float my, float mw,
     ctx->vy += b * ry / dt;
     ctx->vw += b * rw / dt;
     ctx->vh += b * rh / dt;
+    filter_clamp_state(ctx);
 }
 
 esp_err_t track_process(track_ctx_t *ctx, const uint8_t *rgb565, uint16_t w, uint16_t h,
@@ -1151,10 +1223,12 @@ esp_err_t track_process(track_ctx_t *ctx, const uint8_t *rgb565, uint16_t w, uin
     float near_margin = 0.0f;
 
     int refined = 0;
+    bool cand_refined[TRACK_MAX_CANDS] = { false };
     for (int k = 0; k < ranked && refined < budget; k++) {
         track_cand_t *cand = &cands.c[order[k]];
         uint32_t tr = prof_now(ctx);
         refine_local(ctx, rgb565, cand);
+        cand_refined[order[k]] = true;
         out->prof_refine_calls++;
         uint32_t tr2 = prof_now(ctx);
         out->prof_refine_us += tr2 - tr;
@@ -1173,10 +1247,14 @@ esp_err_t track_process(track_ctx_t *ctx, const uint8_t *rgb565, uint16_t w, uin
     }
 
     if (best < 0) {
-        /* 细化没命中（或预算外的候选）：统一评估一次。没被细化的候选按初步
-         * 验证的指标参与「离门限最近」上报，已细化但没过的同理。 */
+        /* 细化没命中（或预算外的候选）：统一评估一次。没被细化的候选是
+         * 粗扫框，没经过任何夹取，参与评估前先补一遍统一夹取，免得兜底
+         * 接受一个宽度跌破 min_box_px 的框。已细化的候选已经夹过，不动。 */
         for (int i = 0; i < cands.n; i++) {
-            const track_cand_t *cand = &cands.c[i];
+            track_cand_t *cand = &cands.c[i];
+            if (!cand_refined[i]) {
+                box_clamp_cand(ctx, cand);
+            }
             const float q = cand_quality(cand, thr_score, thr_ncc, thr_hist);
             if (q >= 0.0f) {
                 if (best < 0 || q > best_q) {
