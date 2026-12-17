@@ -1,6 +1,7 @@
 /* track_detect 实现：见头文件注释。 */
 #include "track_detect.h"
 
+#include "track_fast_math.h"
 #include "track_ncc.h"
 
 #include <math.h>
@@ -90,7 +91,7 @@ struct track_ctx_s {
 typedef struct {
     int16_t x, y, bw, bh;
     int16_t step;                  /* 粗扫步长，细扫时用来定范围 */
-    float   contrast;              /* 排序用：窗口均值 − 环绕均值 */
+    int32_t contrast_q10;          /* 排序用：内区均值 − 环绕均值，Q10 定点（1024 = 1.0） */
     float   score;                 /* 窗口反投影均值 */
     float   ncc;
     float   hist;
@@ -414,13 +415,15 @@ static inline float box_score(const struct track_ctx_s *ctx, int x, int y, int b
     return (float)box_sum(ctx, x, y, bw, bh) / ((float)(bw * bh) * 255.0f);
 }
 
-/* 候选排序分数 = 内区均值 − 环绕均值。
+/* 候选排序分数 = 内区均值 − 环绕均值，Q10 定点（1024 表示均值 1.0）。
  * 内区取窗口中心 80%：颜色模型就是从参考图的这一块学的，参考图自带的
  * 背景边角不算进"目标"。环绕 = 内区以外、窗口每边外扩 bw/4 以内。
  * 只按整窗均值排会偏向"躲在目标肚子里的小框"：它均值最高，却不是目标；
  * 加上环绕项后，贴着目标边缘的框分数最高——再小一圈，环绕里就混进目标
- * 自己的颜色，再大一圈，内区里就混进背景。 */
-static inline float box_contrast(const struct track_ctx_s *ctx, int x, int y, int bw, int bh)
+ * 自己的颜色，再大一圈，内区里就混进背景。
+ * 算术走 track_contrast_q10：粗扫每个候选原本要做浮点除法，改整数定点
+ * 去掉这条热路径上的浮点收口；1/1024 的刻度远细于候选间对比度差异。 */
+static inline int32_t box_contrast(const struct track_ctx_s *ctx, int x, int y, int bw, int bh)
 {
     int m = bw / 4;
     if (m < 2) {
@@ -450,11 +453,10 @@ static inline float box_contrast(const struct track_ctx_s *ctx, int x, int y, in
     const int rarea = (ox1 - ox0) * (oy1 - oy0) - area;
     const uint32_t s = box_sum(ctx, ix, iy, iw, ih);
     if (rarea <= 0) {
-        return (float)s / ((float)area * 255.0f);
+        return track_contrast_q10(s, area, 0u, rarea);
     }
     const uint32_t ring = box_sum(ctx, ox0, oy0, ox1 - ox0, oy1 - oy0) - s;
-    return ((float)s * (float)rarea - (float)ring * (float)area) /
-           ((float)area * (float)rarea * 255.0f);
+    return track_contrast_q10(s, area, ring, rarea);
 }
 
 static inline bool cand_overlap(const track_cand_t *a, const track_cand_t *b)
@@ -473,7 +475,7 @@ static void cands_offer(track_cands_t *list, const track_cand_t *cand)
             i++;
             continue;
         }
-        if (list->c[i].contrast >= cand->contrast) {
+        if (list->c[i].contrast_q10 >= cand->contrast_q10) {
             return;
         }
         for (int j = i; j + 1 < list->n; j++) {
@@ -481,11 +483,11 @@ static void cands_offer(track_cands_t *list, const track_cand_t *cand)
         }
         list->n--;
     }
-    if (list->n == TRACK_MAX_CANDS && cand->contrast <= list->c[TRACK_MAX_CANDS - 1].contrast) {
+    if (list->n == TRACK_MAX_CANDS && cand->contrast_q10 <= list->c[TRACK_MAX_CANDS - 1].contrast_q10) {
         return;
     }
     int pos = (list->n < TRACK_MAX_CANDS) ? list->n++ : TRACK_MAX_CANDS - 1;
-    while (pos > 0 && list->c[pos - 1].contrast < cand->contrast) {
+    while (pos > 0 && list->c[pos - 1].contrast_q10 < cand->contrast_q10) {
         list->c[pos] = list->c[pos - 1];
         pos--;
     }
@@ -507,7 +509,7 @@ static void scan_rect(const struct track_ctx_s *ctx, track_cands_t *list, int bw
             cand.score = 0.0f;
             cand.ncc = 0.0f;
             cand.hist = 0.0f;
-            cand.contrast = box_contrast(ctx, x, y, bw, bh);
+            cand.contrast_q10 = box_contrast(ctx, x, y, bw, bh);
             cands_offer(list, &cand);
             if (x >= xb) {
                 break;
@@ -650,9 +652,9 @@ static void refine_cands(const struct track_ctx_s *ctx, track_cands_t *list)
         }
         for (int y = ya; y <= yb; y++) {
             for (int x = xa; x <= xb; x++) {
-                float v = box_contrast(ctx, x, y, c->bw, c->bh);
-                if (v > c->contrast) {
-                    c->contrast = v;
+                int32_t v = box_contrast(ctx, x, y, c->bw, c->bh);
+                if (v > c->contrast_q10) {
+                    c->contrast_q10 = v;
                     c->x = (int16_t)x;
                     c->y = (int16_t)y;
                 }

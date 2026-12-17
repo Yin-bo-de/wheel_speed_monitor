@@ -4,6 +4,7 @@
 #include "unity.h"
 #include "unity_runner.h"
 #include "track_detect.h"
+#include "track_fast_math.h"
 #include "track_ref.h"
 #include "track_ncc.h"
 
@@ -1502,6 +1503,157 @@ static void test_zncc_int_edge_cases(void)
     TEST_ASSERT_EQUAL_FLOAT(0.0f, track_ncc_score(&ref, NULL));
 }
 
+/* ---- M5-b：box_contrast Q10 定点对拍 ---- */
+
+/* 旧浮点公式参考实现（与改前 track_detect.c 的 box_contrast 同式）。 */
+static float contrast_float_ref(uint32_t s, int area, uint32_t ring, int rarea)
+{
+    if (rarea <= 0) {
+        return (float)s / ((float)area * 255.0f);
+    }
+    return ((float)s * (float)rarea - (float)ring * (float)area) /
+           ((float)area * (float)rarea * 255.0f);
+}
+
+typedef struct {
+    uint32_t s;
+    int32_t  area;
+    uint32_t ring;
+    int32_t  rarea;
+} contrast_case_t;
+
+/* 按 QVGA 半分辨率（hw=160, hh=120）真实几何生成一组满足 helper 溢出
+ * 前提的输入：s ∈ [0, area*255]、ring ∈ [0, rarea*255]，位置随机以覆盖
+ * 贴边裁剪后的内区/外环面积；force_rarea >= 0 时强制指定 rarea。 */
+static contrast_case_t contrast_make_case(int force_rarea)
+{
+    const int hw = FW / 2;
+    const int hh = FH / 2;
+    const int bw = 2 + (int)(ncc_rand() % (uint32_t)(hw - 1));
+    const int bh = 2 + (int)(ncc_rand() % (uint32_t)(hh - 1));
+    const int x = (int)(ncc_rand() % (uint32_t)(hw - bw + 1));
+    const int y = (int)(ncc_rand() % (uint32_t)(hh - bh + 1));
+    int m = bw / 4;
+    if (m < 2) {
+        m = 2;
+    }
+    int ox0 = x - m;
+    int oy0 = y - m;
+    int ox1 = x + bw + m;
+    int oy1 = y + bh + m;
+    if (ox0 < 0) {
+        ox0 = 0;
+    }
+    if (oy0 < 0) {
+        oy0 = 0;
+    }
+    if (ox1 > hw) {
+        ox1 = hw;
+    }
+    if (oy1 > hh) {
+        oy1 = hh;
+    }
+    const int iw = bw - 2 * (bw / 10);
+    const int ih = bh - 2 * (bh / 10);
+    contrast_case_t c;
+    c.area = iw * ih;
+    c.rarea = (ox1 - ox0) * (oy1 - oy0) - c.area;
+    if (force_rarea >= 0) {
+        c.rarea = force_rarea;
+    }
+    c.s = ncc_rand() % ((uint32_t)c.area * 255u + 1u);
+    if (c.rarea > 0) {
+        c.ring = ncc_rand() % ((uint32_t)c.rarea * 255u + 1u);
+    } else {
+        c.rarea = 0;
+        c.ring = 0u;
+    }
+    return c;
+}
+
+static void contrast_check_case(const contrast_case_t *c)
+{
+    const int32_t q = track_contrast_q10(c->s, c->area, c->ring, c->rarea);
+    const float ref_q10 = contrast_float_ref(c->s, c->area, c->ring, c->rarea) * 1024.0f;
+    /* 两个均值各自四舍五入误差 ≤0.5 刻度，差值误差 ≤1 刻度；多留 1e-3
+     * 容差吸收浮点参考公式自身的舍入。 */
+    TEST_ASSERT_TRUE(q >= -1024 && q <= 1024);
+    TEST_ASSERT_TRUE(fabsf((float)q - ref_q10) <= 1.0f + 1e-3f);
+}
+
+/* 27. box_contrast 的 Q10 定点 helper 对拍：≥1 万组随机 (s,area,ring,rarea)
+ *     （含 rarea=0/1、贴边裁剪面积、0 与满幅、当前半分辨率最大内区/外环
+ *     面积）误差 ≤1 个 Q10 刻度；随机 1 万对比较，严格排序方向只在浮点
+ *     值差 <1 刻度内允许翻转，定点打平只在浮点值差 <2 刻度内允许。 */
+static void test_contrast_fixed_point_matches_float(void)
+{
+    s_ncc_rng = 0xC0FFEE01u;
+
+    /* 边界与极值：rarea 0/1、最小框/最大内区/最大外环面积、0 与满幅。 */
+    static const contrast_case_t edges[] = {
+        { 0u, 4096, 0u, 0 },                        /* rarea=0：只返回内区 */
+        { 4096u * 255u, 4096, 0u, 0 },              /* rarea=0：内区满幅 */
+        { 2048u * 255u, 4096, 0u, 1 },
+        { 0u, 4096, 255u, 1 },                      /* 内区 0、环绕满幅 → -1024 */
+        { 4096u * 255u, 4096, 0u, 1 },
+        { 0u, 12513, 0u, 0 },                       /* 当前 QVGA 半分辨率最大内区 */
+        { 12513u * 255u, 12513, 0u, 0 },
+        { 0u, 12513, 15104u * 255u, 15104 },        /* 最大外环面积满幅 */
+        { 12513u * 255u, 12513, 15104u * 255u, 15104 },
+        { 0u, 4, 0u, 0 },                           /* 最小框内区面积 */
+        { 4u * 255u, 4, 32u * 255u, 32 },
+    };
+    for (size_t i = 0; i < sizeof(edges) / sizeof(edges[0]); i++) {
+        contrast_check_case(&edges[i]);
+    }
+
+    int groups = 0;
+    for (int i = 0; i < 10000; i++) {
+        contrast_case_t c;
+        if ((i % 100) == 0) {
+            c = contrast_make_case((i / 100) % 2 == 0 ? 0 : 1);
+        } else {
+            c = contrast_make_case(-1);
+        }
+        if ((i % 16) == 0) {
+            c.s = 0u;
+        } else if ((i % 16) == 1) {
+            c.s = (uint32_t)c.area * 255u;
+        } else if ((i % 16) == 2 && c.rarea > 0) {
+            c.ring = 0u;
+        } else if ((i % 16) == 3 && c.rarea > 0) {
+            c.ring = (uint32_t)c.rarea * 255u;
+        }
+        contrast_check_case(&c);
+        groups++;
+    }
+    TEST_ASSERT_TRUE(groups >= 10000);
+
+    /* 成对比较：内区与环绕各自四舍五入，单个对比度的误差可达 ±1 刻度。
+     * 因此严格方向反转只可能出现在浮点值差 <1 刻度内；而定点打平（差 0）
+     * 时两点可各差近 1 刻度，浮点值差可接近 2 刻度。 */
+    int pairs = 0;
+    for (int i = 0; i < 10000; i++) {
+        const contrast_case_t a = contrast_make_case((i % 97) == 0 ? 1 : -1);
+        const contrast_case_t b = contrast_make_case((i % 89) == 0 ? 0 : -1);
+        const int32_t qa = track_contrast_q10(a.s, a.area, a.ring, a.rarea);
+        const int32_t qb = track_contrast_q10(b.s, b.area, b.ring, b.rarea);
+        const float fa = contrast_float_ref(a.s, a.area, a.ring, a.rarea) * 1024.0f;
+        const float fb = contrast_float_ref(b.s, b.area, b.ring, b.rarea) * 1024.0f;
+        const int sq = (qa > qb) - (qa < qb);
+        const int sf = (fa > fb) - (fa < fb);
+        if (sq != sf) {
+            if (sq == 0) {
+                TEST_ASSERT_TRUE(fabsf(fa - fb) < 2.0f + 1e-3f);
+            } else {
+                TEST_ASSERT_TRUE(fabsf(fa - fb) <= 1.0f + 1e-3f);
+            }
+        }
+        pairs++;
+    }
+    TEST_ASSERT_TRUE(pairs >= 10000);
+}
+
 NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_idle_without_ref, "test_idle_without_ref", __LINE__);
     UnityDefaultTestRun(test_search_then_lock, "test_search_then_lock", __LINE__);
@@ -1529,4 +1681,5 @@ NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_patch_padding_independent, "test_patch_padding_independent", __LINE__);
     UnityDefaultTestRun(test_zncc_int_matches_float_reference, "test_zncc_int_matches_float_reference", __LINE__);
     UnityDefaultTestRun(test_zncc_int_edge_cases, "test_zncc_int_edge_cases", __LINE__);
+    UnityDefaultTestRun(test_contrast_fixed_point_matches_float, "test_contrast_fixed_point_matches_float", __LINE__);
 )
