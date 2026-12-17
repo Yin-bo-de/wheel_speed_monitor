@@ -135,6 +135,14 @@ v1.10.0 真机日志：提速达标（proc avg 43–73ms、loop/send 7.9fps、dr
 - **5 秒日志拆两行**：`track 5s:` 主状态 + `track 5s mem:` 阶段耗时/堆余量/`refine_n`（每帧平均细化次数），避免串口 ~200 字符截断。
 - 宿主机单测 17/17（tracker 14 个用例）；`idf.py build` 零告警，版本 1.10.1。待真机确认：预分配是否成功、ctx 是否落在 INTERNAL、integ/coarse/refine 耗时变化、框尺寸是否稳定在 [min,max]。
 
+### 13. 阶段 2 准确率体系：M2 综合评分 + M3 颜色容忍（v1.11.0，待真机验证）
+
+v1.10.1 真机日志：M1a 生效（prealloc ok，int_free 131823 / int_largest 59392 → 运行期 ~41KB / ~19KB，proc avg 38–52ms），框尺寸 bug 已消失（宽高比与参考图一致）；但锁上 13s 后在 `score=0.19 ncc=0.62 hist=0.35` 丢锁（ncc 一直高，颜色两项掉到门限下），SEARCH 里最优候选 `score 0.28–0.31 / ncc 0.41–0.49 / hist 0.32–0.46` 差 score 一点锁不上。
+
+- **M2 综合评分门限**（`track_detect.c`，无新增配置项）：三项硬与门改为「单项硬下限（基准门限 ×0.5）+ 加权综合分（score 0.25 / ncc 0.45 / hist 0.30）≥ 三项门限的同一加权和」；原来三个门限值照旧生效，旧 NVS 不用迁移。`cands_rank` 预筛改为硬下限为主、保留旧 score 门限兜底（粗扫阶段 ncc 未细化会偏低）。SEARCH 加 ratio test（第二通过候选与 best 综合分差 <0.05 判歧义不锁）、连续命中位置一致性（跳变 >2×框尺寸计数重算）；TRACK/LOST 加运动残差门控（偏离预测中心 > max(1×框尺寸, 24px) 判未命中）。候选统一夹取移到初次 verify 之前修掉指标与框不一致。
+- **M3 颜色容忍**（`track_ref.c`）：`accumulate()` 软分箱——自身 bin 全权重，H±1（环绕）/S±1/V±1 各 1/4；参考图建模与 `track_ref_hist_match` 共用同一核，`track_ref_backproject` 仍单次查表；`track_ref_t` 无新字段。
+- 宿主测试 17/17 通过：track_detect 18 个用例（新增 `test_ambiguous_targets_not_locked`、`test_jumping_hits_do_not_lock`、`test_motion_jump_rejected`、`test_combo_compensates_low_score`，旧代码上 4 个全部复现失败）；track_ref 7 个用例（新增 `test_exposure_shift_robustness`，旧代码 hist 0.088 / 反投影 0，新代码 0.24–0.29 / 63）。`idf.py build` 零告警，版本 1.11.0。待真机确认：同样场景下 ncc 高而 score 低时不再丢锁、丢锁后 SEARCH 能更快重锁。
+
 ---
 
 ## 三、验证状态

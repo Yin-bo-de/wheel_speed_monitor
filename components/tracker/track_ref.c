@@ -135,7 +135,18 @@ static void resample_lum(const uint8_t *src, int stride, int x0, int y0, int cw,
     }
 }
 
-/* 统计 (x0,y0)-(x1,y1) 的加权直方图。 */
+/* 软分箱：像素自身的 bin 拿全权重，相邻 bin（H±1、S±1、V±1）各分 1/4。
+ * 曝光轻微变化会移动 V bin、白平衡漂移会移动 H bin；硬分箱下整个像素
+ * 的质量会掉进邻 bin 而 LUT 原地为 0，直方图匹配随之崩掉。把权重摊到
+ * 邻格后，参考图自身与偏移后的 patch 在交界处仍有重叠，同时不会把
+ * 直方图摊平（1/4 时单像素总质量只多出 1~1.5 倍，distinct 仍够用）。
+ * 边界（S=0/7、V=0/3）不再向夹到自身的"邻格"重复加，避免边界像素
+ * 的自身权重被动放大。 */
+#define REF_SOFT_DIV 4u
+
+/* 统计 (x0,y0)-(x1,y1) 的加权直方图（软分箱）。参考图建模与 patch 匹配
+ * 必须共用这一个核，否则"自己匹配自己"的直方图交集会掉。
+ * backproject 仍只查一次 LUT，不在这里加多表查询。 */
 static void accumulate(const uint8_t *rgb565, int stride, int x0, int y0, int x1, int y1,
                        uint32_t *mass)
 {
@@ -143,7 +154,27 @@ static void accumulate(const uint8_t *rgb565, int stride, int x0, int y0, int x1
         const uint8_t *row = rgb565 + (size_t)y * (size_t)stride;
         for (int x = x0; x < x1; x++) {
             uint32_t bin = px_bin(rd_px(row + (size_t)x * 2u));
-            mass[bin] += bin_weight(bin);
+            uint32_t w = bin_weight(bin);
+            uint32_t nw = w / REF_SOFT_DIV;
+            uint32_t h = bin >> 5;
+            uint32_t s = (bin >> 2) & 7u;
+            uint32_t v = bin & 3u;
+
+            mass[bin] += w;
+            mass[(((h + 1u) & 15u) << 5) | (s << 2) | v] += nw;
+            mass[(((h + 15u) & 15u) << 5) | (s << 2) | v] += nw;
+            if (s > 0u) {
+                mass[(h << 5) | ((s - 1u) << 2) | v] += nw;
+            }
+            if (s + 1u < TRACK_HIST_S_BINS) {
+                mass[(h << 5) | ((s + 1u) << 2) | v] += nw;
+            }
+            if (v > 0u) {
+                mass[(h << 5) | (s << 2) | (v - 1u)] += nw;
+            }
+            if (v + 1u < TRACK_HIST_V_BINS) {
+                mass[(h << 5) | (s << 2) | (v + 1u)] += nw;
+            }
         }
     }
 }

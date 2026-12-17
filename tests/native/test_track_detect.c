@@ -770,6 +770,155 @@ static void test_refine_budget(void)
     fixture_free(&f);
 }
 
+/* 15. 同帧两个一样的强目标：ratio test 判歧义，SEARCH 连续多帧不锁定；
+ *     移除一个后能正常锁定 */
+static void test_ambiguous_targets_not_locked(void)
+{
+    track_cfg_t cfg;
+    track_default_cfg(&cfg);
+
+    fixture_t f;
+    fixture_init(&f);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_set_ref(f.ctx, &f.ref));
+
+    uint32_t now = 1000;
+    track_result_t res;
+    for (uint32_t i = 0; i < (uint32_t)cfg.lock_frames + 3u; i++) {
+        fill_bg();
+        draw_target(60, 40, 48, 48);
+        draw_target(200, 140, 48, 48);
+        process(&f, i, now, &res);
+        now += 33;
+        TEST_ASSERT_EQUAL_INT(TRACK_STATE_SEARCH, res.state);
+        TEST_ASSERT_FALSE(res.valid);
+        /* 歧义帧仍上报 best 的三项分数供日志排查 */
+        TEST_ASSERT_TRUE(res.ncc > 0.0f);
+    }
+
+    /* 移除一个目标后，单目标场景应正常经过 lock_frames 帧锁定 */
+    for (uint32_t i = 0; i < cfg.lock_frames; i++) {
+        fill_bg();
+        draw_target(60, 40, 48, 48);
+        process(&f, 100u + i, now, &res);
+        now += 33;
+    }
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_TRACK, res.state);
+    TEST_ASSERT_TRUE(res.valid);
+    TEST_ASSERT_TRUE(fabsf(res.cx - 84.0f) <= 8.0f);
+    TEST_ASSERT_TRUE(fabsf(res.cy - 64.0f) <= 8.0f);
+    fixture_free(&f);
+}
+
+/* 16. SEARCH 连续命中但每帧位置跳得很远（不一致）：不累计锁定；
+ *     位置稳定后正常锁定 */
+static void test_jumping_hits_do_not_lock(void)
+{
+    track_cfg_t cfg;
+    track_default_cfg(&cfg);
+    const int pos[4][2] = { { 20, 20 }, { 220, 20 }, { 20, 150 }, { 220, 150 } };
+
+    fixture_t f;
+    fixture_init(&f);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_set_ref(f.ctx, &f.ref));
+
+    uint32_t now = 1000;
+    track_result_t res;
+    for (uint32_t i = 0; i < (uint32_t)cfg.lock_frames + 3u; i++) {
+        const int *p = pos[i % 4u];
+        fill_bg();
+        draw_target(p[0], p[1], 48, 48);
+        process(&f, i, now, &res);
+        now += 33;
+        TEST_ASSERT_EQUAL_INT(TRACK_STATE_SEARCH, res.state);
+        TEST_ASSERT_FALSE(res.valid);
+    }
+
+    /* 位置稳定后重新累计连续命中 */
+    for (uint32_t i = 0; i < cfg.lock_frames; i++) {
+        fill_bg();
+        draw_target(100, 60, 48, 48);
+        process(&f, 100u + i, now, &res);
+        now += 33;
+    }
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_TRACK, res.state);
+    TEST_ASSERT_TRUE(res.valid);
+    TEST_ASSERT_TRUE(fabsf(res.cx - 124.0f) <= 8.0f);
+    TEST_ASSERT_TRUE(fabsf(res.cy - 84.0f) <= 8.0f);
+    fixture_free(&f);
+}
+
+/* 17. TRACK 态目标单帧跳到局部搜索窗内远处（残差 > 一个框尺寸）：
+ *     运动残差门控拒绝，进 LOST 而不是跟过去 */
+static void test_motion_jump_rejected(void)
+{
+    fixture_t f;
+    fixture_init(&f);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_set_ref(f.ctx, &f.ref));
+
+    uint32_t now = 1000;
+    track_result_t res;
+    fill_bg();
+    draw_target(100, 60, 48, 48);
+    for (uint32_t i = 0; i < 3; i++) {
+        process(&f, i, now, &res);
+        now += 33;
+    }
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_TRACK, res.state);
+    TEST_ASSERT_TRUE(res.valid);
+
+    /* 中心 (124,84) -> (188,84)：跳 64px，仍在局部搜索窗（约 ±72px）内，
+     * 但超过 max(1×48, 24)=48px 的残差门限 */
+    fill_bg();
+    draw_target(164, 60, 48, 48);
+    process(&f, 10, now, &res);
+    now += 33;
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_LOST, res.state);
+    TEST_ASSERT_FALSE(res.valid);
+    TEST_ASSERT_EQUAL_UINT32(1, res.lost_frames);
+    fixture_free(&f);
+}
+
+/* 18. 综合分补偿：ncc 高、score 略低于基准门限（各硬下限之上），
+ *     旧全与逻辑会因 score 不过拒掉，新综合分应能锁定并继续跟踪 */
+static void test_combo_compensates_low_score(void)
+{
+    track_cfg_t cfg;
+    track_default_cfg(&cfg);
+    /* 真实目标在当前参考图下 score≈0.386、ncc≈1.0、hist≈0.99：
+     * 把 score 基准门限抬到 0.45，score 单项不过但硬下限(.225)过，且
+     * combo(≈0.84) >= combo_thr(0.25*0.45+0.45*0.55+0.30*0.60=0.54)。 */
+    cfg.score_thr = 0.45f;
+    cfg.score_thr_track = 0.45f;
+
+    fixture_t f;
+    fixture_init(&f);
+    track_set_cfg(f.ctx, &cfg);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_set_ref(f.ctx, &f.ref));
+
+    uint32_t now = 1000;
+    track_result_t res;
+    fill_bg();
+    draw_target(120, 70, 48, 48);
+    for (uint32_t i = 0; i < cfg.lock_frames; i++) {
+        process(&f, i, now, &res);
+        now += 33;
+    }
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_TRACK, res.state);
+    TEST_ASSERT_TRUE(res.valid);
+    TEST_ASSERT_TRUE(res.score < cfg.score_thr);
+    TEST_ASSERT_TRUE(res.score >= cfg.score_thr * 0.5f);
+    TEST_ASSERT_TRUE(res.ncc > cfg.ncc_thr);
+    TEST_ASSERT_TRUE(res.hist > cfg.hist_thr);
+
+    for (uint32_t i = 0; i < 5; i++) {
+        process(&f, 20u + i, now, &res);
+        now += 33;
+        TEST_ASSERT_EQUAL_INT(TRACK_STATE_TRACK, res.state);
+        TEST_ASSERT_TRUE(res.valid);
+    }
+    fixture_free(&f);
+}
+
 NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_idle_without_ref, "test_idle_without_ref", __LINE__);
     UnityDefaultTestRun(test_search_then_lock, "test_search_then_lock", __LINE__);
@@ -785,4 +934,8 @@ NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_profiler_stage_times, "test_profiler_stage_times", __LINE__);
     UnityDefaultTestRun(test_refine_budget, "test_refine_budget", __LINE__);
     UnityDefaultTestRun(test_nonsquare_static_scale_stable, "test_nonsquare_static_scale_stable", __LINE__);
+    UnityDefaultTestRun(test_ambiguous_targets_not_locked, "test_ambiguous_targets_not_locked", __LINE__);
+    UnityDefaultTestRun(test_jumping_hits_do_not_lock, "test_jumping_hits_do_not_lock", __LINE__);
+    UnityDefaultTestRun(test_motion_jump_rejected, "test_motion_jump_rejected", __LINE__);
+    UnityDefaultTestRun(test_combo_compensates_low_score, "test_combo_compensates_low_score", __LINE__);
 )

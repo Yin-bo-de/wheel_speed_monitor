@@ -28,6 +28,26 @@
 #define TRACK_REFINE_BUDGET_TRACK  1
 /* 候选预估分量化粒度：分差小于 0.02 视为相近，保持粗扫的对比度顺序。 */
 #define TRACK_EST_QUANT    50.0f
+/* 综合分权重（和为 1）：ncc 是模板匹配最可信的一项，权重最高；score 是
+ * 颜色反投影均值，受背景/光照影响最大，权重最低；hist 居中。 */
+#define TRACK_W_SCORE      0.25f
+#define TRACK_W_NCC        0.45f
+#define TRACK_W_HIST       0.30f
+/* 单项硬下限 = 基准门限 × 该比例：任一项掉到一半以下直接否决，防止
+ * 综合分被另外两项的余量掩盖掉的单项崩溃。 */
+#define TRACK_HARD_FLOOR_SCALE 0.5f
+/* SEARCH ratio test：最优候选与第二通过候选的综合分差小于它视为歧义
+ * （多目标/重复纹理），量纲是 combo 0..1。 */
+#define TRACK_AMBIG_MARGIN     0.05f
+/* SEARCH 锁定阶段的帧间位置一致性：相邻命中中心跳变超过
+ * 该倍数 × max(框宽,框高) 视为换了目标，连续命中计数从本次重算。 */
+#define TRACK_LOCK_GATE_BOXES  2.0f
+/* TRACK/LOST 运动残差门控：测量中心偏离预测中心超过
+ * max(TRACK_MOTION_GATE_BOXES × max(bw,bh), TRACK_MOTION_GATE_MIN_PX)
+ * 视为单帧跳到远处相似物。依据：局部搜索窗口半径约 local_ratio×框尺寸，
+ * 超过约一个框尺寸的残差已超出正常运动模型（速度项已含预测），不再接受。 */
+#define TRACK_MOTION_GATE_BOXES 1.0f
+#define TRACK_MOTION_GATE_MIN_PX 24.0f
 
 /* TRACK/LOST 态只在这几个尺度上找：目标在相邻两帧之间不会忽大忽小。 */
 static const float s_track_scales[] = { 0.80f, 0.90f, 1.00f, 1.12f, 1.25f };
@@ -46,6 +66,10 @@ struct track_ctx_s {
     float         cx, cy, bw, bh;  /* 平滑后的框：中心 + 尺寸 */
     float         vx, vy, vw, vh;  /* 像素速度 */
     uint32_t      last_ms;
+    /* SEARCH 锁定阶段的上一次命中位置：连续命中必须彼此接近，避免把
+     * 不同位置凑起来的零星命中当成锁定。 */
+    bool          last_hit_valid;
+    float         last_hit_x, last_hit_y;
     uint32_t     *integ;           /* (hw+1)*(hh+1) 积分图 */
     uint8_t      *patch;           /* TRACK_PATCH_MAX² 的验证用 patch */
     track_clock_fn_t clock;        /* 可选的分阶段计时时钟，NULL 表示不测 */
@@ -307,6 +331,8 @@ esp_err_t track_set_ref(track_ctx_t *ctx, const track_ref_t *ref)
     ctx->lock_count = 0;
     ctx->lost_frames = 0;
     ctx->f_init = false;
+    ctx->last_hit_valid = false;
+    ctx->last_hit_x = ctx->last_hit_y = 0.0f;
     ctx->vx = ctx->vy = ctx->vw = ctx->vh = 0.0f;
     return ESP_OK;
 }
@@ -321,6 +347,8 @@ void track_clear_ref(track_ctx_t *ctx)
     ctx->lock_count = 0;
     ctx->lost_frames = 0;
     ctx->f_init = false;
+    ctx->last_hit_valid = false;
+    ctx->last_hit_x = ctx->last_hit_y = 0.0f;
     ctx->cx = ctx->cy = ctx->bw = ctx->bh = 0.0f;
     ctx->vx = ctx->vy = ctx->vw = ctx->vh = 0.0f;
 }
@@ -1008,29 +1036,59 @@ static void refine_local(const struct track_ctx_s *ctx, const uint8_t *rgb565, t
     search_pos(ctx, rgb565, cand, 1, 1, false);
 }
 
-/* 通过全部门限的候选才有质量分，否则返回 -1。 */
-static float cand_quality(const track_cand_t *cand, float thr_score, float thr_ncc, float thr_hist)
+/* 加权综合分（0..1 量纲，权重和为 1）。 */
+static inline float combo_score(const track_cand_t *cand)
 {
-    if (cand->score < thr_score || cand->ncc < thr_ncc || cand->hist < thr_hist) {
-        return -1.0f;
-    }
-    return cand->ncc + cand->hist + cand->score;
+    return TRACK_W_SCORE * cand->score + TRACK_W_NCC * cand->ncc + TRACK_W_HIST * cand->hist;
 }
 
-/* 初步验证后的候选排序：只收 score 过门限的（颜色均值都过不了，细化只会
- * 白花时间），按 score+ncc+hist 的粗略综合分降序。分差量化到一档以内
- * 视为相近，插入排序只在严格更大时前移，因此相近时保持粗扫顺序。
+/* 综合分门槛 = 三项基准门限的同一组加权和：三项都刚好等于门限时
+ * combo 恰好等于门槛，与旧的全与门限等价。 */
+static inline float combo_threshold(float thr_score, float thr_ncc, float thr_hist)
+{
+    return TRACK_W_SCORE * thr_score + TRACK_W_NCC * thr_ncc + TRACK_W_HIST * thr_hist;
+}
+
+/* 单项硬下限：基准门限 × 0.5，三项都要过。 */
+static inline bool cand_hard_ok(const track_cand_t *cand, float thr_score, float thr_ncc, float thr_hist)
+{
+    return cand->score >= thr_score * TRACK_HARD_FLOOR_SCALE &&
+           cand->ncc >= thr_ncc * TRACK_HARD_FLOOR_SCALE &&
+           cand->hist >= thr_hist * TRACK_HARD_FLOOR_SCALE;
+}
+
+/* 候选通过「单项硬下限 + 加权综合分」才返回综合分，否则返回 -1。
+ * 单项掉一点但其它项余量够可以补回来，三项全崩仍被硬下限直接否决。 */
+static float cand_quality(const track_cand_t *cand, float thr_score, float thr_ncc, float thr_hist)
+{
+    if (!cand_hard_ok(cand, thr_score, thr_ncc, thr_hist)) {
+        return -1.0f;
+    }
+    const float combo = combo_score(cand);
+    if (combo < combo_threshold(thr_score, thr_ncc, thr_hist)) {
+        return -1.0f;
+    }
+    return combo;
+}
+
+/* 初步验证后的候选排序：预筛以单项硬下限为主（新综合分语义下 score 可
+ * 低于基准门限、靠 ncc/hist 补）；仍保留旧的 score 门限作为兜底——粗扫
+ * 阶段 ncc 是在未细化的框上算的，尺度/位置偏差会把 ncc 压得很低（细化后
+ * 可回到 1.0），只认硬下限会把唯一能细化的目标候选直接丢掉。两条都不满足
+ * 才跳过。按加权综合分降序，分差量化到一档以内视为相近，插入排序只在
+ * 严格更大时前移，因此相近时保持粗扫顺序。
  * 返回可细化候选个数，索引写进 order。 */
-static int cands_rank(const track_cands_t *cands, float thr_score, int *order)
+static int cands_rank(const track_cands_t *cands, float thr_score, float thr_ncc, float thr_hist,
+                      int *order)
 {
     int key[TRACK_MAX_CANDS];
     int n = 0;
     for (int i = 0; i < cands->n; i++) {
         const track_cand_t *c = &cands->c[i];
-        if (c->score < thr_score) {
+        if (!cand_hard_ok(c, thr_score, thr_ncc, thr_hist) && c->score < thr_score) {
             continue;
         }
-        const int k = (int)((c->score + c->ncc + c->hist) * TRACK_EST_QUANT);
+        const int k = (int)(combo_score(c) * TRACK_EST_QUANT);
         int pos = n++;
         order[pos] = i;
         key[pos] = k;
@@ -1173,14 +1231,15 @@ esp_err_t track_process(track_ctx_t *ctx, const uint8_t *rgb565, uint16_t w, uin
     uint32_t t_now = prof_now(ctx);
     out->prof_integ_us = t_now - t_phase;
 
+    /* 预测位置 = 上一中心 + 速度 × dt；dt 不可信时退回上一中心。
+     * 非 SEARCH 路径用来定位局部搜索窗，也用于运动残差门控。 */
+    float pcx = ctx->cx;
+    float pcy = ctx->cy;
     track_cands_t cands;
     cands.n = 0;
     if (global) {
         search_global(ctx, &cands);
     } else {
-        /* 预测位置 = 上一中心 + 速度 × dt；dt 不可信时退回上一中心。 */
-        float pcx = ctx->cx;
-        float pcy = ctx->cy;
         const uint32_t dms = now_ms - ctx->last_ms;
         if (dms > 0u && dms <= TRACK_MAX_DT_MS) {
             const float dt = (float)dms / 1000.0f;
@@ -1200,6 +1259,11 @@ esp_err_t track_process(track_ctx_t *ctx, const uint8_t *rgb565, uint16_t w, uin
         cands.c[i].bw = (int16_t)(cands.c[i].bw * 2);
         cands.c[i].bh = (int16_t)(cands.c[i].bh * 2);
     }
+    /* 所有候选在初次验证前统一按尺寸规则夹取：验证指标、细化与最终上报
+     * 必须针对同一个框，不能等兜底分支再改几何。 */
+    for (int i = 0; i < cands.n; i++) {
+        box_clamp_cand(ctx, &cands.c[i]);
+    }
 
     const float thr_score = global ? cfg->score_thr : cfg->score_thr_track;
     const float thr_ncc = global ? cfg->ncc_thr : cfg->ncc_thr_track;
@@ -1215,7 +1279,7 @@ esp_err_t track_process(track_ctx_t *ctx, const uint8_t *rgb565, uint16_t w, uin
     }
 
     int order[TRACK_MAX_CANDS];
-    const int ranked = cands_rank(&cands, thr_score, order);
+    const int ranked = cands_rank(&cands, thr_score, thr_ncc, thr_hist, order);
     const int budget = global ? TRACK_REFINE_BUDGET_SEARCH : TRACK_REFINE_BUDGET_TRACK;
     int best = -1;
     float best_q = 0.0f;
@@ -1247,14 +1311,10 @@ esp_err_t track_process(track_ctx_t *ctx, const uint8_t *rgb565, uint16_t w, uin
     }
 
     if (best < 0) {
-        /* 细化没命中（或预算外的候选）：统一评估一次。没被细化的候选是
-         * 粗扫框，没经过任何夹取，参与评估前先补一遍统一夹取，免得兜底
-         * 接受一个宽度跌破 min_box_px 的框。已细化的候选已经夹过，不动。 */
+        /* 细化没命中（或预算外的候选）：统一评估一次。所有候选在验证前
+         * 已经统一夹取过，这里直接按现有几何评估。 */
         for (int i = 0; i < cands.n; i++) {
             track_cand_t *cand = &cands.c[i];
-            if (!cand_refined[i]) {
-                box_clamp_cand(ctx, cand);
-            }
             const float q = cand_quality(cand, thr_score, thr_ncc, thr_hist);
             if (q >= 0.0f) {
                 if (best < 0 || q > best_q) {
@@ -1263,15 +1323,22 @@ esp_err_t track_process(track_ctx_t *ctx, const uint8_t *rgb565, uint16_t w, uin
                 }
                 continue;
             }
-            /* 记下离门限最近的候选：三项里缺口最大的那项决定它差多远，
-             * 这个值最大的最接近通过。列表是按对比度排的，c[0] 往往是背景
-             * 边缘，拿它调门限等于盲调。 */
-            float m = cand->score - thr_score;
-            if (cand->ncc - thr_ncc < m) {
-                m = cand->ncc - thr_ncc;
-            }
-            if (cand->hist - thr_hist < m) {
-                m = cand->hist - thr_hist;
+            /* 记下离门限最近的候选：按综合分缺口算，缺口最大的最接近通过；
+             * 没过单项硬下限的按最紧的那项下限缺口给负数。列表是按对比度
+             * 排的，c[0] 往往是背景边缘，拿它调门限等于盲调。 */
+            float m;
+            if (!cand_hard_ok(cand, thr_score, thr_ncc, thr_hist)) {
+                m = cand->score - thr_score * TRACK_HARD_FLOOR_SCALE;
+                float t = cand->ncc - thr_ncc * TRACK_HARD_FLOOR_SCALE;
+                if (t < m) {
+                    m = t;
+                }
+                t = cand->hist - thr_hist * TRACK_HARD_FLOOR_SCALE;
+                if (t < m) {
+                    m = t;
+                }
+            } else {
+                m = combo_score(cand) - combo_threshold(thr_score, thr_ncc, thr_hist);
             }
             if (near < 0 || m > near_margin) {
                 near = i;
@@ -1280,18 +1347,94 @@ esp_err_t track_process(track_ctx_t *ctx, const uint8_t *rgb565, uint16_t w, uin
         }
     }
 
+    /* 非 SEARCH 态运动残差门控：测量中心相对预测中心跳得太远，视为单帧
+     * 跟到了远处相似物，按未命中走原来的丢失/宽限逻辑。 */
+    if (best >= 0 && !global) {
+        const track_cand_t *cand = &cands.c[best];
+        const float mcx = (float)cand->x + (float)cand->bw * 0.5f;
+        const float mcy = (float)cand->y + (float)cand->bh * 0.5f;
+        const float box_max = (float)(cand->bw > cand->bh ? cand->bw : cand->bh);
+        float gate = TRACK_MOTION_GATE_BOXES * box_max;
+        if (gate < TRACK_MOTION_GATE_MIN_PX) {
+            gate = TRACK_MOTION_GATE_MIN_PX;
+        }
+        const float dx = mcx - pcx;
+        const float dy = mcy - pcy;
+        if (dx * dx + dy * dy > gate * gate) {
+            near = best; /* 被门控拒绝的候选分数留给日志排查 */
+            near_margin = 0.0f;
+            best = -1;
+        }
+    }
+
+    /* SEARCH ratio test：除 best 外还有第二个通过门限且综合分与 best
+     * 相差不到 AMBIG_MARGIN，说明场景里有多目标/重复纹理，本帧判歧义
+     * 按未命中处理，不累计锁定计数，上报 best 的三项分数供排查。 */
+    if (best >= 0 && global) {
+        float q2 = -1.0f;
+        for (int i = 0; i < cands.n; i++) {
+            if (i == best) {
+                continue;
+            }
+            float q = cand_quality(&cands.c[i], thr_score, thr_ncc, thr_hist);
+            if (q < 0.0f) {
+                continue;
+            }
+            /* 另一个候选也通过了初步门限：预算有剩就同样细化再比。未细化
+             * 的粗框分数系统性偏低，直接比会把真正的双目标歧义漏掉。 */
+            if (!cand_refined[i] && refined < budget) {
+                track_cand_t *other = &cands.c[i];
+                uint32_t tr = prof_now(ctx);
+                refine_local(ctx, rgb565, other);
+                cand_refined[i] = true;
+                out->prof_refine_calls++;
+                uint32_t tr2 = prof_now(ctx);
+                out->prof_refine_us += tr2 - tr;
+                uint32_t tv = prof_now(ctx);
+                verify_cand(ctx, rgb565, other);
+                uint32_t tv2 = prof_now(ctx);
+                out->prof_verify_us += tv2 - tv;
+                refined++;
+                q = cand_quality(other, thr_score, thr_ncc, thr_hist);
+            }
+            if (q > q2) {
+                q2 = q;
+            }
+        }
+        if (q2 >= 0.0f && best_q - q2 < TRACK_AMBIG_MARGIN) {
+            near = best;
+            near_margin = 0.0f;
+            best = -1;
+        }
+    }
+
     if (best >= 0) {
         const track_cand_t *cand = &cands.c[best];
+        const float mcx = (float)cand->x + (float)cand->bw * 0.5f;
+        const float mcy = (float)cand->y + (float)cand->bh * 0.5f;
         out->score = cand->score;
         out->ncc = cand->ncc;
         out->hist = cand->hist;
-        filter_update(ctx, (float)cand->x + (float)cand->bw * 0.5f,
-                      (float)cand->y + (float)cand->bh * 0.5f,
-                      (float)cand->bw, (float)cand->bh, now_ms);
+        filter_update(ctx, mcx, mcy, (float)cand->bw, (float)cand->bh, now_ms);
         if (global) {
-            if (ctx->lock_count < 255u) {
+            /* 连续命中的位置必须彼此接近；跳太远视为换了目标，计数从本次
+             * 重算，避免不同位置的零星命中凑够 lock_frames 误锁。 */
+            const float box_max = (float)(cand->bw > cand->bh ? cand->bw : cand->bh);
+            const float gate = TRACK_LOCK_GATE_BOXES * box_max;
+            bool jumped = false;
+            if (ctx->lock_count > 0u && ctx->last_hit_valid) {
+                const float dx = mcx - ctx->last_hit_x;
+                const float dy = mcy - ctx->last_hit_y;
+                jumped = (dx * dx + dy * dy > gate * gate);
+            }
+            if (jumped) {
+                ctx->lock_count = 1u;
+            } else if (ctx->lock_count < 255u) {
                 ctx->lock_count++;
             }
+            ctx->last_hit_x = mcx;
+            ctx->last_hit_y = mcy;
+            ctx->last_hit_valid = true;
             if (ctx->lock_count >= cfg->lock_frames) {
                 ctx->state = TRACK_STATE_TRACK;
                 ctx->lost_frames = 0;
@@ -1309,6 +1452,7 @@ esp_err_t track_process(track_ctx_t *ctx, const uint8_t *rgb565, uint16_t w, uin
         }
         if (global) {
             ctx->lock_count = 0;
+            ctx->last_hit_valid = false;
         } else {
             ctx->lost_frames++;
             if (ctx->lost_frames >= cfg->lost_grace) {
@@ -1318,6 +1462,7 @@ esp_err_t track_process(track_ctx_t *ctx, const uint8_t *rgb565, uint16_t w, uin
                 ctx->lock_count = 0;
                 ctx->lost_frames = 0;
                 ctx->f_init = false;
+                ctx->last_hit_valid = false;
             } else {
                 ctx->state = TRACK_STATE_LOST;
             }

@@ -86,6 +86,36 @@ static void make_noise(uint8_t *img)
     }
 }
 
+static uint16_t get_px(const uint8_t *img, int w, int x, int y)
+{
+    const uint8_t *p = img + ((size_t)y * (size_t)w + (size_t)x) * 2u;
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+/* 把整幅 RGB565 图的像素颜色乘上同一个系数（截到 0..255 再重新量化），
+ * 模拟曝光/光照整体变化。 */
+static void scale_image(const uint8_t *src, uint8_t *dst, int w, int h, float scale)
+{
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            uint16_t px = get_px(src, w, x, y);
+            uint32_t r = (px >> 11) & 0x1Fu;
+            uint32_t g = (px >> 5) & 0x3Fu;
+            uint32_t b = px & 0x1Fu;
+            r = (r << 3) | (r >> 2);
+            g = (g << 2) | (g >> 4);
+            b = (b << 3) | (b >> 2);
+            int nr = (int)lroundf((float)r * scale);
+            int ng = (int)lroundf((float)g * scale);
+            int nb = (int)lroundf((float)b * scale);
+            if (nr > 255) nr = 255;
+            if (ng > 255) ng = 255;
+            if (nb > 255) nb = 255;
+            put_px(dst, w, x, y, pack565((uint8_t)nr, (uint8_t)ng, (uint8_t)nb));
+        }
+    }
+}
+
 static uint8_t lut_peak(const track_ref_t *ref)
 {
     uint8_t peak = 0;
@@ -229,6 +259,43 @@ static void test_multi_color_texture_distinct(void)
     TEST_ASSERT_FLOAT_WITHIN(1.0f, 128.0f, tpl_mean(&ref));
 }
 
+/* 7. 曝光/光照整体偏移不影响识别：亮度乘 0.75 / 1.4 后，直方图匹配度
+ *    仍明显高于无关颜色 patch，目标色像素反投影也仍落在 LUT 容差内。 */
+static void test_exposure_shift_robustness(void)
+{
+    static uint8_t ball[REF_BYTES];
+    static uint8_t dark[REF_BYTES];
+    static uint8_t bright[REF_BYTES];
+    static uint8_t green[REF_BYTES];
+    track_ref_t ref;
+    make_ball(ball);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_ref_build(ball, REF_W, REF_H, &ref));
+
+    scale_image(ball, dark, REF_W, REF_H, 0.75f);
+    scale_image(ball, bright, REF_W, REF_H, 1.4f);
+    for (int y = 0; y < REF_H; y++) {
+        for (int x = 0; x < REF_W; x++) {
+            uint16_t px = (((x / 4) + (y / 4)) & 1) ? pack565(30, 170, 50) : pack565(90, 220, 110);
+            put_px(green, REF_W, x, y, px);
+        }
+    }
+
+    float h_self = track_ref_hist_match(&ref, ball, REF_W, REF_H);
+    float h_dark = track_ref_hist_match(&ref, dark, REF_W, REF_H);
+    float h_bright = track_ref_hist_match(&ref, bright, REF_W, REF_H);
+    float h_green = track_ref_hist_match(&ref, green, REF_W, REF_H);
+
+    TEST_ASSERT_TRUE(h_self > 0.95f);
+    TEST_ASSERT_TRUE(h_dark > 0.15f);
+    TEST_ASSERT_TRUE(h_bright > 0.15f);
+    TEST_ASSERT_TRUE(h_dark > h_green + 0.08f);
+    TEST_ASSERT_TRUE(h_bright > h_green + 0.08f);
+
+    /* 球心 (23,23) 是红色目标像素；偏移后查表仍应有可观的置信度。 */
+    TEST_ASSERT_TRUE(track_ref_backproject(&ref, get_px(dark, REF_W, 23, 23)) > 30);
+    TEST_ASSERT_TRUE(track_ref_backproject(&ref, get_px(bright, REF_W, 23, 23)) > 30);
+}
+
 NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_build_ball_features, "test_build_ball_features", __LINE__);
     UnityDefaultTestRun(test_hist_match, "test_hist_match", __LINE__);
@@ -236,4 +303,5 @@ NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_flat_image_not_distinct, "test_flat_image_not_distinct", __LINE__);
     UnityDefaultTestRun(test_noise_image_not_distinct, "test_noise_image_not_distinct", __LINE__);
     UnityDefaultTestRun(test_multi_color_texture_distinct, "test_multi_color_texture_distinct", __LINE__);
+    UnityDefaultTestRun(test_exposure_shift_robustness, "test_exposure_shift_robustness", __LINE__);
 )

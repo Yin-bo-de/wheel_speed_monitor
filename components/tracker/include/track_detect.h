@@ -32,12 +32,15 @@ typedef enum {
 } track_state_t;
 
 typedef struct {
-    float    score_thr;       /* 搜索态：窗口反投影均值门限 0..1 */
-    float    score_thr_track; /* 跟踪态放宽门限 */
-    float    ncc_thr;         /* 搜索态：模板 ZNCC 门限 */
-    float    ncc_thr_track;   /* 跟踪态 ZNCC 门限 */
-    float    hist_thr;        /* 搜索态：颜色直方图匹配门限 */
-    float    hist_thr_track;  /* 跟踪态门限 */
+    /* 以下三项门限是基准门限：单项硬下限 = 该门限 × 0.5（三项都要过），
+     * 综合分门槛 = 三项基准门限按权重 0.25 / 0.45 / 0.30 的加权和；
+     * 候选按同一权重算综合分，≥ 综合分门槛即通过。 */
+    float    score_thr;       /* 搜索态：窗口反投影均值基准门限 0..1（权重 0.25） */
+    float    score_thr_track; /* 跟踪态放宽的基准门限（规则同上） */
+    float    ncc_thr;         /* 搜索态：模板 ZNCC 基准门限（权重 0.45） */
+    float    ncc_thr_track;   /* 跟踪态 ZNCC 基准门限（规则同上） */
+    float    hist_thr;        /* 搜索态：颜色直方图匹配基准门限（权重 0.30） */
+    float    hist_thr_track;  /* 跟踪态直方图基准门限（规则同上） */
     uint16_t min_box_px;      /* 搜索态最小框边长（原始分辨率像素） */
     uint16_t max_box_px;      /* 搜索态最大框边长 */
     uint8_t  lock_frames;     /* 连续命中多少帧才进入 TRACK */
