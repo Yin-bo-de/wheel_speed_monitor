@@ -1,6 +1,8 @@
 /* track_detect 实现：见头文件注释。 */
 #include "track_detect.h"
 
+#include "track_ncc.h"
+
 #include <math.h>
 #include <stddef.h>
 #include <string.h>
@@ -700,35 +702,12 @@ static void resample_lum(const uint8_t *src, int stride, int x0, int y0, int cw,
     }
 }
 
-/* 零均值归一化互相关。tpl 已去均值并以 128 为中心，所以直接减 128。
- * 模板或 patch 没有纹理时返回 0：纯色块和谁都不相关，不能算"匹配"。 */
-static float zncc(const uint8_t *tpl, float tpl_norm, const uint8_t *lum)
+/* 零均值归一化互相关。模板已去均值并以 128 为中心，整数实现见 track_ncc.c
+ * （逐像素整数累加，末尾单次 sqrtf/除法收口）。模板或 patch 没有纹理时返回 0：
+ * 纯色块和谁都不相关，不能算"匹配"。 */
+static float zncc(const struct track_ctx_s *ctx, const uint8_t *lum)
 {
-    if (tpl_norm < 1.0f) {
-        return 0.0f;
-    }
-    int32_t sum = 0;
-    for (int i = 0; i < TRACK_TPL_N; i++) {
-        sum += lum[i];
-    }
-    const float mean = (float)sum / (float)TRACK_TPL_N;
-    float num = 0.0f;
-    float den = 0.0f;
-    for (int i = 0; i < TRACK_TPL_N; i++) {
-        float p = (float)lum[i] - mean;
-        num += p * ((float)tpl[i] - 128.0f);
-        den += p * p;
-    }
-    if (den < 1.0f) {
-        return 0.0f;
-    }
-    float v = num / (tpl_norm * sqrtf(den));
-    if (v > 1.0f) {
-        v = 1.0f;
-    } else if (v < -1.0f) {
-        v = -1.0f;
-    }
-    return v;
+    return track_ncc_score(&ctx->ref, lum);
 }
 
 /* 把候选框（原始分辨率）最近邻抽稀拷进 patch 缓冲，返回拷贝后的尺寸。 */
@@ -884,7 +863,7 @@ static float cand_ncc_fast(struct track_ctx_s *ctx, const uint8_t *rgb565, int x
             }
         }
     }
-    return zncc(ctx->ref.tpl, ctx->ref.tpl_norm, lum);
+    return zncc(ctx, lum);
 }
 
 /* 精确 ZNCC：拷进 patch 缓冲再面积平均到 24×24（与模板同一种重采样）。 */
@@ -900,7 +879,7 @@ static float cand_ncc(const struct track_ctx_s *ctx, const uint8_t *rgb565, int 
     const int x0 = pw / TRACK_CROP_DIV;
     const int y0 = ph / TRACK_CROP_DIV;
     resample_lum(ctx->patch, TRACK_PATCH_STRIDE, x0, y0, pw - 2 * x0, ph - 2 * y0, lum);
-    return zncc(ctx->ref.tpl, ctx->ref.tpl_norm, lum);
+    return zncc(ctx, lum);
 }
 
 /* 完整验证：窗口均值 + 模板 ZNCC + 颜色直方图交集。 */
@@ -920,7 +899,7 @@ static void verify_cand(const struct track_ctx_s *ctx, const uint8_t *rgb565, tr
     const int x0 = pw / TRACK_CROP_DIV;
     const int y0 = ph / TRACK_CROP_DIV;
     resample_lum(ctx->patch, TRACK_PATCH_STRIDE, x0, y0, pw - 2 * x0, ph - 2 * y0, lum);
-    cand->ncc = zncc(ctx->ref.tpl, ctx->ref.tpl_norm, lum);
+    cand->ncc = zncc(ctx, lum);
     cand->hist = track_ref_hist_match_stride(&ctx->ref, ctx->patch, (uint16_t)pw,
                                              (uint16_t)ph, TRACK_PATCH_STRIDE);
 }

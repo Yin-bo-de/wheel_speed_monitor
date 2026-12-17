@@ -48,6 +48,7 @@ set(LOG_CORE_SRCS
 )
 set(TRACKER_SRCS
     ${CMAKE_CURRENT_SOURCE_DIR}/../../components/tracker/track_ref.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../components/tracker/track_ncc.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../components/tracker/track_detect.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../components/tracker/track_ctl.c
 )

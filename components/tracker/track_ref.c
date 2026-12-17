@@ -231,6 +231,8 @@ esp_err_t track_ref_build(const uint8_t *rgb565, uint16_t w, uint16_t h, track_r
     }
     const float mean = (float)sum / (float)REF_TPL_N;
     float norm2 = 0.0f;
+    int32_t tpl_sum = 0;
+    uint32_t tpl_sq_sum = 0;
     for (int i = 0; i < REF_TPL_N; i++) {
         int v = (int)lroundf((float)lum[i] - mean) + 128;
         if (v < 0) {
@@ -241,8 +243,15 @@ esp_err_t track_ref_build(const uint8_t *rgb565, uint16_t w, uint16_t h, track_r
         out->tpl[i] = (uint8_t)v;
         float d = (float)v - 128.0f;
         norm2 += d * d;
+        /* 整数统计量必须取自最终存入 tpl[] 的值（含 clamp 后的取整结果），
+         * 否则与 tpl_norm 的语义不一致。 */
+        const int32_t ti = v - 128;
+        tpl_sum += ti;
+        tpl_sq_sum += (uint32_t)(ti * ti);
     }
     out->tpl_norm = sqrtf(norm2);
+    out->tpl_sum = tpl_sum;
+    out->tpl_sq_sum = tpl_sq_sum;
 
     /* 判别力 = 颜色集中度 × 纹理强度 × 结构保持度，三项各挡一种废图。
      *   集中度 = 1 − 归一化熵：纯色熵为 0，色噪声把几百个 bin 摊平、熵接近 1，

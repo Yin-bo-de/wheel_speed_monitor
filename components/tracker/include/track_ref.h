@@ -40,6 +40,11 @@ typedef struct {
     uint8_t  lut[TRACK_HIST_BINS];                  /* 反投影置信度 0..255 */
     uint8_t  tpl[TRACK_TPL_SIZE*TRACK_TPL_SIZE];    /* 零均值灰度模板，128 为均值 */
     float    tpl_norm;                              /* 去均值后的 L2 范数 */
+    /* 整数 ZNCC 用的模板统计量：T_i = (int32_t)tpl[i] - 128。
+     * 必须从最终存入的 tpl[] 计算，与 tpl_norm 同一来源；去均值取整后
+     * tpl_sum 不一定严格为 0，整数公式里要保留它。 */
+    int32_t  tpl_sum;                               /* Σ T_i */
+    uint32_t tpl_sq_sum;                            /* Σ T_i²，最大约 9.4e6 */
     float    distinct;                              /* 判别力 0..1 */
 } track_ref_t;
 

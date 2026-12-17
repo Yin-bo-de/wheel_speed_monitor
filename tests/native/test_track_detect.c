@@ -5,6 +5,7 @@
 #include "unity_runner.h"
 #include "track_detect.h"
 #include "track_ref.h"
+#include "track_ncc.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -1214,6 +1215,293 @@ static void test_patch_padding_independent(void)
     fixture_free(&fb);
 }
 
+/* ---- M4：整数 ZNCC 对拍与边界用例 ---- */
+
+#define NCC_N (TRACK_TPL_SIZE * TRACK_TPL_SIZE)
+
+/* 测试内保留的旧浮点参考实现（与改前 track_detect.c 的 zncc 同式）。 */
+static float zncc_float_ref(const track_ref_t *ref, const uint8_t *lum)
+{
+    if (ref == NULL || lum == NULL || ref->tpl_norm < 1.0f) {
+        return 0.0f;
+    }
+    int32_t sum = 0;
+    for (int i = 0; i < NCC_N; i++) {
+        sum += lum[i];
+    }
+    const float mean = (float)sum / (float)NCC_N;
+    float num = 0.0f;
+    float den = 0.0f;
+    for (int i = 0; i < NCC_N; i++) {
+        float p = (float)lum[i] - mean;
+        num += p * ((float)ref->tpl[i] - 128.0f);
+        den += p * p;
+    }
+    if (den < 1.0f) {
+        return 0.0f;
+    }
+    float v = num / (ref->tpl_norm * sqrtf(den));
+    if (v > 1.0f) {
+        v = 1.0f;
+    } else if (v < -1.0f) {
+        v = -1.0f;
+    }
+    return v;
+}
+
+/* 按 tpl[] 重算整数统计量与浮点范数，模拟 track_ref_build 的收尾。 */
+static void fill_ref_stats(track_ref_t *ref)
+{
+    int32_t tpl_sum = 0;
+    uint32_t tpl_sq_sum = 0;
+    float norm2 = 0.0f;
+    for (int i = 0; i < NCC_N; i++) {
+        const int32_t t = (int32_t)ref->tpl[i] - 128;
+        tpl_sum += t;
+        tpl_sq_sum += (uint32_t)(t * t);
+        const float d = (float)t;
+        norm2 += d * d;
+    }
+    ref->tpl_sum = tpl_sum;
+    ref->tpl_sq_sum = tpl_sq_sum;
+    ref->tpl_norm = sqrtf(norm2);
+}
+
+static uint32_t s_ncc_rng = 0x13579BDFu;
+
+static uint32_t ncc_rand(void)
+{
+    s_ncc_rng = s_ncc_rng * 1664525u + 1013904223u;
+    return s_ncc_rng;
+}
+
+static void check_ncc_group(const track_ref_t *ref, const uint8_t *lum)
+{
+    const float vi = track_ncc_score(ref, lum);
+    const float vf = zncc_float_ref(ref, lum);
+    TEST_ASSERT_TRUE(vi >= -1.0f && vi <= 1.0f);
+    TEST_ASSERT_TRUE(fabsf(vi - vf) <= 1e-4f);
+}
+
+/* 25. 整数 ZNCC 与旧浮点参考逐组对拍：≥200 组，覆盖随机、低对比度、
+ *     全同亮度、高噪声、模板平移、接近模板、梯度、反转等，差 ≤1e-4。 */
+static void test_zncc_int_matches_float_reference(void)
+{
+    s_ncc_rng = 0x13579BDFu;
+    track_ref_t ref;
+    uint8_t lum[NCC_N];
+    int groups = 0;
+
+    for (int g = 0; g < 240; g++) {
+        memset(&ref, 0, sizeof(ref));
+        const int kind = g % 8;
+        const int offset = (int)(ncc_rand() % (uint32_t)NCC_N);
+
+        /* 先填模板，再填亮度（模板平移类需要完整的 tpl[]）。 */
+        switch (kind) {
+        case 0:
+        case 2:
+        case 3:
+            for (int i = 0; i < NCC_N; i++) {
+                ref.tpl[i] = (uint8_t)(ncc_rand() >> 24);
+            }
+            break;
+        case 1:
+            for (int i = 0; i < NCC_N; i++) {
+                ref.tpl[i] = (uint8_t)((((i / TRACK_TPL_SIZE) / 3) & 1) ? 190 : 70);
+            }
+            break;
+        case 4:
+            for (int i = 0; i < NCC_N; i++) {
+                ref.tpl[i] = (uint8_t)(((i % TRACK_TPL_SIZE) < 12) ? 200 : 56);
+            }
+            break;
+        case 5:
+            for (int i = 0; i < NCC_N; i++) {
+                const int x = i % TRACK_TPL_SIZE;
+                const int y = i / TRACK_TPL_SIZE;
+                ref.tpl[i] = (uint8_t)(((x + y) & 1) ? 180 : 76);
+            }
+            break;
+        case 6:
+            for (int i = 0; i < NCC_N; i++) {
+                ref.tpl[i] = (uint8_t)(20 + (i % TRACK_TPL_SIZE) * 9);
+            }
+            break;
+        default: /* 7 */
+            for (int i = 0; i < NCC_N; i++) {
+                ref.tpl[i] = (uint8_t)((i & 2) ? 220 : 36);
+            }
+            break;
+        }
+
+        switch (kind) {
+        case 0:
+            for (int i = 0; i < NCC_N; i++) {
+                lum[i] = (uint8_t)(ncc_rand() >> 16);
+            }
+            break;
+        case 1: /* 低对比度：128 ± 6 */
+            for (int i = 0; i < NCC_N; i++) {
+                lum[i] = (uint8_t)(128 + (int)(ncc_rand() % 13u) - 6);
+            }
+            break;
+        case 2: /* 全同亮度：无纹理 */
+            for (int i = 0; i < NCC_N; i++) {
+                lum[i] = 96;
+            }
+            break;
+        case 3: /* 高噪声：全幅值随机 */
+            for (int i = 0; i < NCC_N; i++) {
+                lum[i] = (uint8_t)(ncc_rand() >> 8);
+            }
+            break;
+        case 4: /* 模板平移（含跨行平移） */
+            for (int i = 0; i < NCC_N; i++) {
+                lum[i] = ref.tpl[(i + offset) % NCC_N];
+            }
+            break;
+        case 5: /* 接近模板：模板 + 小幅噪声 */
+            for (int i = 0; i < NCC_N; i++) {
+                int v = (int)ref.tpl[i] + (int)(ncc_rand() % 21u) - 10;
+                if (v < 0) {
+                    v = 0;
+                } else if (v > 255) {
+                    v = 255;
+                }
+                lum[i] = (uint8_t)v;
+            }
+            break;
+        case 6:
+            for (int i = 0; i < NCC_N; i++) {
+                lum[i] = (uint8_t)(ncc_rand() >> 24);
+            }
+            break;
+        default: /* 7：与模板无关的低对比度两值亮度 */
+            for (int i = 0; i < NCC_N; i++) {
+                lum[i] = (uint8_t)((i & 2) ? 105 : 151);
+            }
+            break;
+        }
+
+        fill_ref_stats(&ref);
+        check_ncc_group(&ref, lum);
+        groups++;
+    }
+    TEST_ASSERT_TRUE(groups >= 200);
+
+    /* track_ref_build 产出的真实参考图：tpl_sum / tpl_sq_sum 必须与从
+     * 最终 tpl[] 重算的值一致，且与浮点参考对拍通过。 */
+    fixture_t f;
+    fixture_init(&f);
+    track_ref_t recomputed = f.ref;
+    fill_ref_stats(&recomputed);
+    TEST_ASSERT_EQUAL_INT32(recomputed.tpl_sum, f.ref.tpl_sum);
+    TEST_ASSERT_EQUAL_UINT32(recomputed.tpl_sq_sum, f.ref.tpl_sq_sum);
+    TEST_ASSERT_TRUE(f.ref.tpl_sq_sum > 0u);
+
+    for (int g = 0; g < 8; g++) {
+        for (int i = 0; i < NCC_N; i++) {
+            int v = (int)f.ref.tpl[i];
+            if ((g & 1) != 0) {
+                v += g * 3 - 10;
+            }
+            if (g >= 2) {
+                v += (int)(ncc_rand() % 17u) - 8;
+            }
+            if (v < 0) {
+                v = 0;
+            } else if (v > 255) {
+                v = 255;
+            }
+            lum[i] = (uint8_t)v;
+        }
+        check_ncc_group(&f.ref, lum);
+    }
+    fixture_free(&f);
+}
+
+/* 26. 整数 ZNCC 边界：全同亮度、无纹理模板、完全一致、反转、
+ *     非零 tpl_sum、den64 < N、空指针。 */
+static void test_zncc_int_edge_cases(void)
+{
+    track_ref_t ref;
+    uint8_t lum[NCC_N];
+    memset(&ref, 0, sizeof(ref));
+
+    /* 1) 全同亮度：无纹理 → 0（模板有纹理时也一样） */
+    for (int i = 0; i < NCC_N; i++) {
+        ref.tpl[i] = (uint8_t)(((i % TRACK_TPL_SIZE) < 12) ? 200 : 56);
+        lum[i] = 77;
+    }
+    fill_ref_stats(&ref);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, track_ncc_score(&ref, lum));
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, zncc_float_ref(&ref, lum));
+
+    /* 2) 模板无纹理（tpl 全是 128 → tpl_sq_sum==0）→ 0 */
+    for (int i = 0; i < NCC_N; i++) {
+        ref.tpl[i] = 128;
+        lum[i] = (uint8_t)((i * 7) & 0xFF);
+    }
+    fill_ref_stats(&ref);
+    TEST_ASSERT_EQUAL_UINT32(0, ref.tpl_sq_sum);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, track_ncc_score(&ref, lum));
+
+    /* 3) 与模板完全一致 → ≥0.999；亮度反转 → ≤-0.999（零均值对称模板） */
+    for (int i = 0; i < NCC_N; i++) {
+        ref.tpl[i] = (uint8_t)(((i % TRACK_TPL_SIZE) < 12) ? 200 : 56);
+        lum[i] = ref.tpl[i];
+    }
+    fill_ref_stats(&ref);
+    TEST_ASSERT_EQUAL_INT32(0, ref.tpl_sum);
+    const float self = track_ncc_score(&ref, lum);
+    TEST_ASSERT_TRUE(self >= 0.999f);
+    TEST_ASSERT_TRUE(fabsf(self - zncc_float_ref(&ref, lum)) <= 1e-4f);
+
+    for (int i = 0; i < NCC_N; i++) {
+        lum[i] = (uint8_t)(255 - ref.tpl[i]);
+    }
+    const float inv = track_ncc_score(&ref, lum);
+    TEST_ASSERT_TRUE(inv <= -0.999f);
+    TEST_ASSERT_TRUE(fabsf(inv - zncc_float_ref(&ref, lum)) <= 1e-4f);
+
+    /* 4) tpl_sum 明显非零：漏掉 sumL*tpl_sum 项会让结果差 ~0.4，
+     *    对拍 1e-4 能直接抓住。 */
+    for (int i = 0; i < NCC_N; i++) {
+        ref.tpl[i] = (uint8_t)((i % 5 == 0) ? 60 : 158);
+    }
+    fill_ref_stats(&ref);
+    TEST_ASSERT_TRUE(ref.tpl_sum != 0);
+    TEST_ASSERT_TRUE(ref.tpl_sq_sum > 0u);
+    s_ncc_rng = 0x2468ACE1u;
+    for (int i = 0; i < NCC_N; i++) {
+        int v = (int)ref.tpl[i] + (int)(ncc_rand() % 31u) - 15;
+        if (v < 0) {
+            v = 0;
+        } else if (v > 255) {
+            v = 255;
+        }
+        lum[i] = (uint8_t)v;
+    }
+    const float skewed = track_ncc_score(&ref, lum);
+    const float skewed_ref = zncc_float_ref(&ref, lum);
+    TEST_ASSERT_TRUE(fabsf(skewed - skewed_ref) <= 1e-4f);
+    TEST_ASSERT_TRUE(skewed > 0.5f);
+
+    /* 5) den64 < N 边界：只有一个像素偏离 128 时方差不足 1，按无纹理返回 0
+     *    （与旧浮点 den < 1.0f 一致）。 */
+    for (int i = 0; i < NCC_N; i++) {
+        lum[i] = 128;
+    }
+    lum[0] = 129;
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, track_ncc_score(&ref, lum));
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, zncc_float_ref(&ref, lum));
+
+    /* 6) 空指针返回 0 */
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, track_ncc_score(NULL, lum));
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, track_ncc_score(&ref, NULL));
+}
+
 NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_idle_without_ref, "test_idle_without_ref", __LINE__);
     UnityDefaultTestRun(test_search_then_lock, "test_search_then_lock", __LINE__);
@@ -1239,4 +1527,6 @@ NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_roi_cache_disable_and_args, "test_roi_cache_disable_and_args", __LINE__);
     UnityDefaultTestRun(test_roi_cache_hit_ratio, "test_roi_cache_hit_ratio", __LINE__);
     UnityDefaultTestRun(test_patch_padding_independent, "test_patch_padding_independent", __LINE__);
+    UnityDefaultTestRun(test_zncc_int_matches_float_reference, "test_zncc_int_matches_float_reference", __LINE__);
+    UnityDefaultTestRun(test_zncc_int_edge_cases, "test_zncc_int_edge_cases", __LINE__);
 )
