@@ -307,9 +307,11 @@ uint8_t track_ref_backproject(const track_ref_t *ref, uint16_t rgb565_px)
     return ref->lut[px_bin(rgb565_px)];
 }
 
-float track_ref_hist_match(const track_ref_t *ref, const uint8_t *rgb565, uint16_t w, uint16_t h)
+float track_ref_hist_match_stride(const track_ref_t *ref, const uint8_t *rgb565,
+                                  uint16_t w, uint16_t h, int stride_bytes)
 {
-    if (ref == NULL || rgb565 == NULL || w == 0u || h == 0u) {
+    if (ref == NULL || rgb565 == NULL || w == 0u || h == 0u ||
+        stride_bytes < (int)w * 2) {
         return 0.0f;
     }
 
@@ -323,7 +325,9 @@ float track_ref_hist_match(const track_ref_t *ref, const uint8_t *rgb565, uint16
 
     uint32_t mass[TRACK_HIST_BINS];
     memset(mass, 0, sizeof(mass));
-    accumulate(rgb565, (int)w * 2, x0, y0, x1, y1, mass);
+    /* patch 可能按固定行距存放（行尾有 padding），必须用调用方给的字节行距，
+     * 不能按 w*2 紧排行读取。 */
+    accumulate(rgb565, stride_bytes, x0, y0, x1, y1, mass);
 
     uint32_t total = 0;
     uint32_t lut_total = 0;
@@ -344,4 +348,10 @@ float track_ref_hist_match(const track_ref_t *ref, const uint8_t *rgb565, uint16
         inter += (a < c) ? a : c;
     }
     return (float)((double)inter / ((double)lut_total * (double)total));
+}
+
+float track_ref_hist_match(const track_ref_t *ref, const uint8_t *rgb565, uint16_t w, uint16_t h)
+{
+    /* 紧排（dense）图像每行字节数就是 w*2。 */
+    return track_ref_hist_match_stride(ref, rgb565, w, h, (int)w * 2);
 }

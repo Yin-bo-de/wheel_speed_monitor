@@ -82,6 +82,13 @@ static size_t s_ctx_prealloc_size;
 #define TRACK_CTX_PREALLOC_W 320u
 #define TRACK_CTX_PREALLOC_H 240u
 
+/* 细化 ROI 缓存：细化阶段把候选周围 luma8 拷进内部 SRAM，避开 PSRAM 稀疏读。
+ * 12KiB 在跟踪态 int_largest≈19KB 之下留 ~7KB 碎片余量；申请失败只是不享受
+ * 缓存，tracker 会完整回退原帧路径，不影响判定语义。设 0 即关闭该功能。 */
+#define TRACK_ROI_CACHE_BYTES 12288u
+static uint8_t *s_roi_cache;
+static size_t s_roi_cache_size;
+
 static uint32_t now_ms(void)
 {
     return xTaskGetTickCount() * portTICK_PERIOD_MS;
@@ -414,6 +421,9 @@ static bool ctx_rebuild(void **mem, track_ctx_t **ctx, uint16_t w, uint16_t h,
     *mem = m;
     *ctx = (track_ctx_t *)m;
     track_set_clock(*ctx, track_clock_us, NULL);
+    /* 每次新建 ctx 都要重新挂上 ROI 缓存（ctx 内存已重塑）；缓存本身不随
+     * ctx 重建释放，s_roi_cache=NULL 时语义等同关闭。 */
+    track_set_roi_cache(*ctx, s_roi_cache, s_roi_cache_size);
     if (internal) {
         ESP_LOGI(TAG, "track ctx %ux%u (%u B INTERNAL)", (unsigned)w, (unsigned)h,
                  (unsigned)need);
@@ -458,6 +468,7 @@ static void track_task(void *arg)
     uint64_t stat_verify_sum = 0;
     uint64_t stat_refine_sum = 0;
     uint64_t stat_refine_calls_sum = 0;
+    uint64_t stat_roi_sum = 0;
     uint64_t stat_int_free_sum = 0;
     uint64_t stat_int_largest_sum = 0;
     uint64_t stat_psram_free_sum = 0;
@@ -524,6 +535,7 @@ static void track_task(void *arg)
             stat_verify_sum = 0;
             stat_refine_sum = 0;
             stat_refine_calls_sum = 0;
+            stat_roi_sum = 0;
             stat_int_free_sum = 0;
             stat_int_largest_sum = 0;
             stat_psram_free_sum = 0;
@@ -610,7 +622,8 @@ static void track_task(void *arg)
          * 是 track_process 单帧耗时，enc 是发布任务最近一次预览编码耗时，
          * drops 是槽忙丢掉的采集帧。第二行是分阶段耗时与堆余量窗口平均，用来
          * 判断 PSRAM 访问是否真是耗时大头，以及内部 SRAM 还有多少余量可给工作
-         * 缓冲；refine_n 是每帧 refine_local 平均调用次数。 */
+         * 缓冲；refine_n 是每帧 refine_local 平均调用次数，roi_n 是每帧
+         * cand_ncc_fast 命中 ROI 缓存的平均次数（验证缓存覆盖热点）。 */
         stat_frames++;
         stat_proc_sum += proc_us;
         if (proc_us > stat_proc_max) {
@@ -621,6 +634,7 @@ static void track_task(void *arg)
         stat_verify_sum += res.prof_verify_us;
         stat_refine_sum += res.prof_refine_us;
         stat_refine_calls_sum += res.prof_refine_calls;
+        stat_roi_sum += res.prof_roi_calls;
         stat_int_free_sum += heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
         stat_int_largest_sum += heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
         stat_psram_free_sum += heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
@@ -638,12 +652,13 @@ static void track_task(void *arg)
                      (double)res.w, (double)res.h, (unsigned long)drops);
             ESP_LOGI(TAG,
                      "track 5s mem: integ=%.1fms coarse=%.1fms verify=%.1fms refine=%.1fms "
-                     "refine_n=%.1f int_free=%u int_largest=%u psram_free=%u",
+                     "refine_n=%.1f roi_n=%.1f int_free=%u int_largest=%u psram_free=%u",
                      (double)stat_integ_sum * inv_frames / 1000.0,
                      (double)stat_coarse_sum * inv_frames / 1000.0,
                      (double)stat_verify_sum * inv_frames / 1000.0,
                      (double)stat_refine_sum * inv_frames / 1000.0,
                      (double)stat_refine_calls_sum * inv_frames,
+                     (double)stat_roi_sum * inv_frames,
                      (unsigned)(stat_int_free_sum / (uint64_t)stat_frames),
                      (unsigned)(stat_int_largest_sum / (uint64_t)stat_frames),
                      (unsigned)(stat_psram_free_sum / (uint64_t)stat_frames));
@@ -656,6 +671,7 @@ static void track_task(void *arg)
             stat_verify_sum = 0;
             stat_refine_sum = 0;
             stat_refine_calls_sum = 0;
+            stat_roi_sum = 0;
             stat_int_free_sum = 0;
             stat_int_largest_sum = 0;
             stat_psram_free_sum = 0;
@@ -688,6 +704,19 @@ esp_err_t bench_track_start(cfg_params_t *cfg, SemaphoreHandle_t cfg_mutex)
     ESP_LOGI(TAG, "track ctx prealloc %ux%u (%u B) %s int_free=%u int_largest=%u",
              TRACK_CTX_PREALLOC_W, TRACK_CTX_PREALLOC_H, (unsigned)prealloc_need,
              s_ctx_prealloc != NULL ? "ok" : (prealloc_need > 0 ? "failed" : "skipped"),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    /* 紧跟 ctx 预分配申请 ROI 缓存：此时 WiFi 刚起、httpd 未起，内部堆余量
+     * 最大。失败不算错误（tracker 回退原帧读取）。日志单独一行，避免和上面
+     * 的预分配行挤在一起超过串口单行 ~200 字符被截断。 */
+    if (TRACK_ROI_CACHE_BYTES > 0u) {
+        s_roi_cache = heap_caps_malloc(TRACK_ROI_CACHE_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (s_roi_cache != NULL) {
+            s_roi_cache_size = TRACK_ROI_CACHE_BYTES;
+        }
+    }
+    ESP_LOGI(TAG, "track roi cache %u B %s int_free=%u int_largest=%u",
+             (unsigned)TRACK_ROI_CACHE_BYTES, s_roi_cache != NULL ? "ok" : "failed",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     /* 栈 8192：track_process / track_ref_build 的大数组在栈上（fmt2jpg 走堆） */

@@ -187,6 +187,46 @@ static void test_hist_match(void)
     TEST_ASSERT_EQUAL_FLOAT(0.0f, track_ref_hist_match(&ref, ball, 0, REF_H));
 }
 
+/* 2b. 带行距的直方图匹配：同一 40×40 patch 按 dense（stride=80）和固定
+ *     行距（stride=96、行尾 padding 填 0xAA）存放，结果必须一致；紧排行距
+ *     时与原 track_ref_hist_match 完全一致。 */
+static void test_hist_match_stride(void)
+{
+    static uint8_t ball[REF_BYTES];
+    track_ref_t ref;
+    make_ball(ball);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_ref_build(ball, REF_W, REF_H, &ref));
+
+    enum { PW = 40, PH = 40, PATCH_STRIDE_BYTES = 96 };
+    static uint8_t dense[PW * PH * 2];
+    static uint8_t padded[PATCH_STRIDE_BYTES * PH];
+    memset(dense, 0x55, sizeof(dense));
+    memset(padded, 0xAA, sizeof(padded));
+    /* 从参考图中心裁 40×40 作为 patch，分别按两种行距摆放。 */
+    for (int y = 0; y < PH; y++) {
+        for (int x = 0; x < PW; x++) {
+            const uint8_t *src = ball + ((size_t)(4 + y) * REF_W + (size_t)(4 + x)) * 2u;
+            uint8_t *d = dense + ((size_t)y * PW + (size_t)x) * 2u;
+            uint8_t *p = padded + (size_t)y * PATCH_STRIDE_BYTES + (size_t)x * 2u;
+            d[0] = src[0];
+            d[1] = src[1];
+            p[0] = src[0];
+            p[1] = src[1];
+        }
+    }
+
+    const float h_dense = track_ref_hist_match_stride(&ref, dense, PW, PH, PW * 2);
+    const float h_padded = track_ref_hist_match_stride(&ref, padded, PW, PH, PATCH_STRIDE_BYTES);
+    const float h_orig = track_ref_hist_match(&ref, dense, PW, PH);
+    TEST_ASSERT_EQUAL_FLOAT(h_dense, h_padded);
+    TEST_ASSERT_EQUAL_FLOAT(h_dense, h_orig);
+    TEST_ASSERT_TRUE(h_dense > 0.3f);
+
+    /* 行距小于一行像素字节数或空指针按非法参数返回 0。 */
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, track_ref_hist_match_stride(&ref, dense, PW, PH, PW * 2 - 2));
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, track_ref_hist_match_stride(NULL, dense, PW, PH, PW * 2));
+}
+
 /* 3. 非法尺寸与空指针 */
 static void test_invalid_args(void)
 {
@@ -299,6 +339,7 @@ static void test_exposure_shift_robustness(void)
 NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_build_ball_features, "test_build_ball_features", __LINE__);
     UnityDefaultTestRun(test_hist_match, "test_hist_match", __LINE__);
+    UnityDefaultTestRun(test_hist_match_stride, "test_hist_match_stride", __LINE__);
     UnityDefaultTestRun(test_invalid_args, "test_invalid_args", __LINE__);
     UnityDefaultTestRun(test_flat_image_not_distinct, "test_flat_image_not_distinct", __LINE__);
     UnityDefaultTestRun(test_noise_image_not_distinct, "test_noise_image_not_distinct", __LINE__);

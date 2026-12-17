@@ -111,6 +111,21 @@ static void fixture_init(fixture_t *f)
     TEST_ASSERT_EQUAL_INT(ESP_OK, track_ref_build(s_ref_img, REF_W, REF_H, &f->ref));
 }
 
+/* 与 fixture_init 相同，但先把整个工作区（含 patch 区）填成 fill 再
+ * track_init：用来验证 patch 行尾 padding 的残留内容不影响输出。 */
+static void fixture_init_filled(fixture_t *f, uint8_t fill)
+{
+    size_t sz = track_ctx_size(FW, FH);
+    TEST_ASSERT_TRUE(sz > 0);
+    f->mem = malloc(sz);
+    TEST_ASSERT_NOT_NULL(f->mem);
+    memset(f->mem, fill, sz);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_init(f->mem, sz, FW, FH, NULL));
+    f->ctx = (track_ctx_t *)f->mem;
+    make_ball(s_ref_img);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_ref_build(s_ref_img, REF_W, REF_H, &f->ref));
+}
+
 static void fixture_free(fixture_t *f)
 {
     free(f->mem);
@@ -919,6 +934,286 @@ static void test_combo_compensates_low_score(void)
     fixture_free(&f);
 }
 
+/* ---- M1b：细化 ROI 缓存用例 ---- */
+
+/* 逐字段比对缓存开/关两路的输出：逐点同源，除诊断计数外应完全一致。 */
+static void assert_result_equivalent(const track_result_t *a, const track_result_t *b)
+{
+    TEST_ASSERT_EQUAL_INT((int)a->state, (int)b->state);
+    TEST_ASSERT_TRUE(a->valid == b->valid);
+    TEST_ASSERT_TRUE(fabsf(a->cx - b->cx) <= 1e-5f);
+    TEST_ASSERT_TRUE(fabsf(a->cy - b->cy) <= 1e-5f);
+    TEST_ASSERT_TRUE(fabsf(a->w - b->w) <= 1e-5f);
+    TEST_ASSERT_TRUE(fabsf(a->h - b->h) <= 1e-5f);
+    TEST_ASSERT_TRUE(fabsf(a->score - b->score) <= 1e-5f);
+    TEST_ASSERT_TRUE(fabsf(a->ncc - b->ncc) <= 1e-5f);
+    TEST_ASSERT_TRUE(fabsf(a->hist - b->hist) <= 1e-5f);
+    TEST_ASSERT_EQUAL_UINT32(a->prof_refine_calls, b->prof_refine_calls);
+}
+
+/* 19. ROI 缓存等价性：同一帧序列（静止 + 移动，覆盖 SEARCH→TRACK）下，
+ *     开/关缓存的每帧输出一致；开缓存时 prof_roi_calls >0，关缓存恒 0。 */
+static void test_roi_cache_equivalence(void)
+{
+    fixture_t fa;
+    fixture_t fb;
+    fixture_init(&fa);
+    fixture_init(&fb);
+    uint8_t *buf = malloc(12288);
+    TEST_ASSERT_NOT_NULL(buf);
+    track_set_roi_cache(fa.ctx, buf, 12288);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_set_ref(fa.ctx, &fa.ref));
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_set_ref(fb.ctx, &fb.ref));
+
+    uint32_t now = 1000;
+    uint32_t roi_hits = 0;
+    track_result_t ra;
+    track_result_t rb;
+
+    /* 静止 6 帧：前 3 帧在 SEARCH 锁定，后 3 帧在 TRACK 稳态 */
+    fill_bg();
+    draw_target(120, 70, 48, 48);
+    for (uint32_t i = 0; i < 6; i++) {
+        process(&fa, i, now, &ra);
+        process(&fb, i, now, &rb);
+        now += 33;
+        assert_result_equivalent(&ra, &rb);
+        TEST_ASSERT_EQUAL_UINT32(0, rb.prof_roi_calls);
+        roi_hits += ra.prof_roi_calls;
+    }
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_TRACK, ra.state);
+
+    /* 移动目标 10 帧：每帧位移 (4, 2)，走局部搜索 + 细化 */
+    int x = 120;
+    int y = 70;
+    for (uint32_t i = 0; i < 10; i++) {
+        x += 4;
+        y += 2;
+        fill_bg();
+        draw_target(x, y, 48, 48);
+        process(&fa, 10u + i, now, &ra);
+        process(&fb, 10u + i, now, &rb);
+        now += 33;
+        assert_result_equivalent(&ra, &rb);
+        TEST_ASSERT_EQUAL_UINT32(0, rb.prof_roi_calls);
+        roi_hits += ra.prof_roi_calls;
+    }
+    TEST_ASSERT_TRUE(roi_hits > 0);
+
+    free(buf);
+    fixture_free(&fa);
+    fixture_free(&fb);
+}
+
+/* 20. 缓冲区装不下典型 ROI：roi_prepare 直接失效，全程回退原帧路径，
+ *     命中计数恒为 0，输出与无缓存完全一致。 */
+static void test_roi_cache_small_buffer_fallback(void)
+{
+    fixture_t fa;
+    fixture_t fb;
+    fixture_init(&fa);
+    fixture_init(&fb);
+    uint8_t small[64];
+    track_set_roi_cache(fa.ctx, small, sizeof(small));
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_set_ref(fa.ctx, &fa.ref));
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_set_ref(fb.ctx, &fb.ref));
+
+    fill_bg();
+    draw_target(100, 60, 48, 48);
+    uint32_t now = 1000;
+    track_result_t ra;
+    track_result_t rb;
+    for (uint32_t i = 0; i < 6; i++) {
+        process(&fa, i, now, &ra);
+        process(&fb, i, now, &rb);
+        now += 33;
+        assert_result_equivalent(&ra, &rb);
+        TEST_ASSERT_EQUAL_UINT32(0, ra.prof_roi_calls);
+        TEST_ASSERT_EQUAL_UINT32(0, rb.prof_roi_calls);
+    }
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_TRACK, ra.state);
+    fixture_free(&fa);
+    fixture_free(&fb);
+}
+
+/* 21. 贴边与缩放目标：ROI 被帧边界裁剪、或细化后段尺度放大越出初始 ROI，
+ *     逐调用包围盒回退必须保证输出与无缓存完全一致。 */
+static void test_roi_cache_edge_and_scale_fallback(void)
+{
+    static const struct {
+        int x, y, sz;
+    } scenes[] = {
+        { 0, 0, 48 },                 /* 贴左上边缘 */
+        { FW - 48, FH - 48, 48 },     /* 贴右下边缘 */
+        { 120, 70, 34 },              /* 缩小目标 0.7x */
+        { 100, 60, 67 },              /* 放大目标 1.4x */
+    };
+    uint32_t total_hits = 0;
+
+    for (size_t s = 0; s < sizeof(scenes) / sizeof(scenes[0]); s++) {
+        fixture_t fa;
+        fixture_t fb;
+        fixture_init(&fa);
+        fixture_init(&fb);
+        uint8_t *buf = malloc(12288);
+        TEST_ASSERT_NOT_NULL(buf);
+        track_set_roi_cache(fa.ctx, buf, 12288);
+        TEST_ASSERT_EQUAL_INT(ESP_OK, track_set_ref(fa.ctx, &fa.ref));
+        TEST_ASSERT_EQUAL_INT(ESP_OK, track_set_ref(fb.ctx, &fb.ref));
+
+        fill_bg();
+        draw_target(scenes[s].x, scenes[s].y, scenes[s].sz, scenes[s].sz);
+        uint32_t now = 1000;
+        track_result_t ra;
+        track_result_t rb;
+        for (uint32_t i = 0; i < 6; i++) {
+            process(&fa, i, now, &ra);
+            process(&fb, i, now, &rb);
+            now += 33;
+            assert_result_equivalent(&ra, &rb);
+            TEST_ASSERT_EQUAL_UINT32(0, rb.prof_roi_calls);
+            total_hits += ra.prof_roi_calls;
+        }
+        free(buf);
+        fixture_free(&fa);
+        fixture_free(&fb);
+    }
+    TEST_ASSERT_TRUE(total_hits > 0);
+}
+
+/* 22. 关闭接口与参数容错：NULL/0 字节关闭后与从未设置一致且不命中；
+ *     track_set_roi_cache(NULL,...) 不崩；track_init 默认关闭。 */
+static void test_roi_cache_disable_and_args(void)
+{
+    fixture_t fa;
+    fixture_t fb;
+    fixture_init(&fa);
+    fixture_init(&fb);
+    uint8_t *buf = malloc(12288);
+    TEST_ASSERT_NOT_NULL(buf);
+    track_set_roi_cache(fa.ctx, buf, 12288);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_set_ref(fa.ctx, &fa.ref));
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_set_ref(fb.ctx, &fb.ref));
+
+    fill_bg();
+    draw_target(120, 70, 48, 48);
+    track_result_t ra;
+    track_result_t rb;
+    uint32_t hits = 0;
+    uint32_t now = 1000;
+    for (uint32_t i = 0; i < 4; i++) {
+        process(&fa, i, now, &ra);
+        process(&fb, i, now, &rb);
+        now += 33;
+        assert_result_equivalent(&ra, &rb);
+        TEST_ASSERT_EQUAL_UINT32(0, rb.prof_roi_calls);
+        hits += ra.prof_roi_calls;
+    }
+    TEST_ASSERT_TRUE(hits > 0);
+
+    /* 关闭缓存后继续同序列：命中归零，输出仍与从未设置的 fb 一致 */
+    track_set_roi_cache(fa.ctx, NULL, 0);
+    for (uint32_t i = 4; i < 8; i++) {
+        process(&fa, i, now, &ra);
+        process(&fb, i, now, &rb);
+        now += 33;
+        assert_result_equivalent(&ra, &rb);
+        TEST_ASSERT_EQUAL_UINT32(0, ra.prof_roi_calls);
+        TEST_ASSERT_EQUAL_UINT32(0, rb.prof_roi_calls);
+    }
+
+    /* 空指针 / 0 字节的各种组合都按关闭处理，只要求不崩、不命中 */
+    track_set_roi_cache(NULL, buf, 12288);
+    track_set_roi_cache(NULL, NULL, 0);
+    track_set_roi_cache(fa.ctx, buf, 0);
+    process(&fa, 8, now, &ra);
+    now += 33;
+    TEST_ASSERT_EQUAL_UINT32(0, ra.prof_roi_calls);
+    track_set_roi_cache(fa.ctx, NULL, 12288);
+    process(&fa, 9, now, &ra);
+    TEST_ASSERT_EQUAL_UINT32(0, ra.prof_roi_calls);
+
+    free(buf);
+    fixture_free(&fa);
+    fixture_free(&fb);
+
+    /* track_init 后默认关闭：不调用 set 也不应有命中 */
+    fixture_t fc;
+    fixture_init(&fc);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_set_ref(fc.ctx, &fc.ref));
+    fill_bg();
+    draw_target(120, 70, 48, 48);
+    track_result_t rc;
+    for (uint32_t i = 0; i < 4; i++) {
+        process(&fc, i, 1000u + 33u * i, &rc);
+        TEST_ASSERT_EQUAL_UINT32(0, rc.prof_roi_calls);
+    }
+    fixture_free(&fc);
+}
+
+/* 23. 命中覆盖率：典型 48px 锁定目标的细化阶段，绝大多数 cand_ncc_fast
+ *     调用都应从 ROI 缓存读 luma。锁定后候选框约 40px：search_scale_pos
+ *     5 尺度 × 5×5 − 1 + 起点 1 = 125 次，search_pos 8 次，search_scale
+ *     2×4 次，合计 141 次；这里要求命中 ≥100（约 70% 下限）。 */
+static void test_roi_cache_hit_ratio(void)
+{
+    fixture_t f;
+    fixture_init(&f);
+    uint8_t *buf = malloc(12288);
+    TEST_ASSERT_NOT_NULL(buf);
+    track_set_roi_cache(f.ctx, buf, 12288);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_set_ref(f.ctx, &f.ref));
+
+    fill_bg();
+    draw_target(120, 70, 48, 48);
+    uint32_t now = 1000;
+    track_result_t res;
+    for (uint32_t i = 0; i < 4; i++) {
+        process(&f, i, now, &res);
+        now += 33;
+    }
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_TRACK, res.state);
+
+    /* 锁定后的稳定帧：一次细化 fast ZNCC 约 141 次（候选框约 40px），命中应占大头 */
+    process(&f, 10, now, &res);
+    printf("roi cache hits: %u (refine_calls=%u)\n",
+           (unsigned)res.prof_roi_calls, (unsigned)res.prof_refine_calls);
+    TEST_ASSERT_EQUAL_UINT32(1, res.prof_refine_calls);
+    TEST_ASSERT_TRUE(res.prof_roi_calls >= 100u);
+
+    free(buf);
+    fixture_free(&f);
+}
+
+/* 24. 回归：patch 行尾 padding 残留不得影响输出。verify_cand 的直方图匹配
+ *     曾按 w*2 行距读固定行距（TRACK_PATCH_STRIDE）的 patch 缓冲，pw<48 时
+ *     错行读到未写入的 padding，结果随 ctx 内存残留字节变化而偶发不同。
+ *     48px 目标在细化阶段框宽约 50px，copy_patch 抽稀后 pw=25<48，必触发。 */
+static void test_patch_padding_independent(void)
+{
+    fixture_t fa;
+    fixture_t fb;
+    fixture_init_filled(&fa, 0xAA);
+    fixture_init_filled(&fb, 0x00);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_set_ref(fa.ctx, &fa.ref));
+    TEST_ASSERT_EQUAL_INT(ESP_OK, track_set_ref(fb.ctx, &fb.ref));
+
+    fill_bg();
+    draw_target(100, 60, 48, 48);
+    uint32_t now = 1000;
+    track_result_t ra;
+    track_result_t rb;
+    for (uint32_t i = 0; i < 6; i++) {
+        process(&fa, i, now, &ra);
+        process(&fb, i, now, &rb);
+        now += 33;
+        assert_result_equivalent(&ra, &rb);
+    }
+    TEST_ASSERT_EQUAL_INT(TRACK_STATE_TRACK, ra.state);
+    fixture_free(&fa);
+    fixture_free(&fb);
+}
+
 NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_idle_without_ref, "test_idle_without_ref", __LINE__);
     UnityDefaultTestRun(test_search_then_lock, "test_search_then_lock", __LINE__);
@@ -938,4 +1233,10 @@ NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_jumping_hits_do_not_lock, "test_jumping_hits_do_not_lock", __LINE__);
     UnityDefaultTestRun(test_motion_jump_rejected, "test_motion_jump_rejected", __LINE__);
     UnityDefaultTestRun(test_combo_compensates_low_score, "test_combo_compensates_low_score", __LINE__);
+    UnityDefaultTestRun(test_roi_cache_equivalence, "test_roi_cache_equivalence", __LINE__);
+    UnityDefaultTestRun(test_roi_cache_small_buffer_fallback, "test_roi_cache_small_buffer_fallback", __LINE__);
+    UnityDefaultTestRun(test_roi_cache_edge_and_scale_fallback, "test_roi_cache_edge_and_scale_fallback", __LINE__);
+    UnityDefaultTestRun(test_roi_cache_disable_and_args, "test_roi_cache_disable_and_args", __LINE__);
+    UnityDefaultTestRun(test_roi_cache_hit_ratio, "test_roi_cache_hit_ratio", __LINE__);
+    UnityDefaultTestRun(test_patch_padding_independent, "test_patch_padding_independent", __LINE__);
 )

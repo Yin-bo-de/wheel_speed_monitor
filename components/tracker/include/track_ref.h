@@ -56,6 +56,13 @@ uint8_t   track_ref_backproject(const track_ref_t *ref, uint16_t rgb565_px);
  * 所以拿参考图自己算会接近 1。 */
 float     track_ref_hist_match(const track_ref_t *ref, const uint8_t *rgb565, uint16_t w, uint16_t h);
 
+/* 同 track_ref_hist_match，但允许 patch 每行按 stride_bytes 字节存放：
+ * track_detect 的验证 patch 缓冲固定行距（TRACK_PATCH_STRIDE），pw 小于
+ * 行宽时行尾 padding 不属于图像数据，按 w*2 当行距会错行并读到 padding。
+ * stride_bytes 不得小于 w*2，否则按非法参数返回 0。 */
+float     track_ref_hist_match_stride(const track_ref_t *ref, const uint8_t *rgb565,
+                                      uint16_t w, uint16_t h, int stride_bytes);
+
 #ifdef __cplusplus
 }
 #endif

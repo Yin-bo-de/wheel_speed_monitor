@@ -72,6 +72,13 @@ struct track_ctx_s {
     float         last_hit_x, last_hit_y;
     uint32_t     *integ;           /* (hw+1)*(hh+1) 积分图 */
     uint8_t      *patch;           /* TRACK_PATCH_MAX² 的验证用 patch */
+    /* 可选细化 ROI 缓存：调用方提供的外部工作区（组件不持有所有权），
+     * NULL 表示关闭；roi_valid 是一次 refine_local 内 roi_prepare 的结果。 */
+    uint8_t      *roi;
+    size_t        roi_bytes;
+    int           roi_x, roi_y, roi_w, roi_h;
+    bool          roi_valid;
+    uint16_t      roi_calls;       /* 本帧 cand_ncc_fast 命中 ROI 缓存的次数 */
     track_clock_fn_t clock;        /* 可选的分阶段计时时钟，NULL 表示不测 */
     void             *clock_user;
 };
@@ -305,6 +312,21 @@ void track_set_clock(track_ctx_t *ctx, track_clock_fn_t clock, void *user)
     }
     ctx->clock = clock;
     ctx->clock_user = user;
+}
+
+void track_set_roi_cache(track_ctx_t *ctx, uint8_t *buf, size_t bytes)
+{
+    if (ctx == NULL) {
+        return;
+    }
+    if (buf == NULL || bytes == 0) {
+        ctx->roi = NULL;
+        ctx->roi_bytes = 0;
+    } else {
+        ctx->roi = buf;
+        ctx->roi_bytes = bytes;
+    }
+    ctx->roi_valid = false;
 }
 
 void track_set_cfg(track_ctx_t *ctx, const track_cfg_t *cfg)
@@ -780,10 +802,23 @@ static float cand_score(const struct track_ctx_s *ctx, int x, int y, int w, int 
     return box_score(ctx, hx, hy, hw, hh);
 }
 
+/* 24×24 稀疏采样在单轴上的取点公式（含帧内 clamp）。ROI 快路径与原帧路径
+ * 共用它，保证两条路径的取点逐点一致。 */
+static inline int ncc_sample_pos(int base, int span, int idx, int limit)
+{
+    int v = base + (idx * span + span / 2) / TRACK_TPL_SIZE;
+    if (v < 0) {
+        v = 0;
+    } else if (v >= limit) {
+        v = limit - 1;
+    }
+    return v;
+}
+
 /* 细搜用的廉价 ZNCC：直接在帧上按 24×24 点采样（最近邻），省掉 patch 拷贝
  * 和面积平均。峰值位置与精确版一致，精度差半个像素，所以最后要用精确版收口。
  * 裁剪比例与模板一致（参考图中心 80%）。 */
-static float cand_ncc_fast(const struct track_ctx_s *ctx, const uint8_t *rgb565, int x, int y, int w, int h)
+static float cand_ncc_fast(struct track_ctx_s *ctx, const uint8_t *rgb565, int x, int y, int w, int h)
 {
     const int fw = (int)ctx->frame_w;
     const int fh = (int)ctx->frame_h;
@@ -793,22 +828,60 @@ static float cand_ncc_fast(const struct track_ctx_s *ctx, const uint8_t *rgb565,
     const int ch = h - 2 * (h / TRACK_CROP_DIV);
     uint8_t lum[TRACK_TPL_N];
 
-    for (int j = 0; j < TRACK_TPL_SIZE; j++) {
-        int yy = y0 + (j * ch + ch / 2) / TRACK_TPL_SIZE;
-        if (yy < 0) {
-            yy = 0;
-        } else if (yy >= fh) {
-            yy = fh - 1;
+    /* 逐调用判定采样点是否全在 ROI 内：细化后段尺度链式放大、贴边 clamp
+     * 都可能让框越出 roi_prepare 的估算范围，只要有一点不在就整次回退
+     * 原帧路径，语义与无缓存时完全一致（只是这次调用失去加速）。 */
+    bool use_roi = false;
+    if (ctx->roi_valid) {
+        int xa = ncc_sample_pos(x0, cw, 0, fw);
+        int xb = ncc_sample_pos(x0, cw, TRACK_TPL_SIZE - 1, fw);
+        int ya = ncc_sample_pos(y0, ch, 0, fh);
+        int yb = ncc_sample_pos(y0, ch, TRACK_TPL_SIZE - 1, fh);
+        /* 采样序列在索引上单调，但防御性取两端极值，不依赖 span 非负 */
+        if (xa > xb) {
+            const int t = xa;
+            xa = xb;
+            xb = t;
         }
-        const uint8_t *row = rgb565 + (size_t)yy * (size_t)fw * 2u;
-        for (int i = 0; i < TRACK_TPL_SIZE; i++) {
-            int xx = x0 + (i * cw + cw / 2) / TRACK_TPL_SIZE;
-            if (xx < 0) {
-                xx = 0;
-            } else if (xx >= fw) {
-                xx = fw - 1;
+        if (ya > yb) {
+            const int t = ya;
+            ya = yb;
+            yb = t;
+        }
+        use_roi = xa >= ctx->roi_x && xb < ctx->roi_x + ctx->roi_w &&
+                  ya >= ctx->roi_y && yb < ctx->roi_y + ctx->roi_h;
+    }
+
+    if (use_roi) {
+        for (int j = 0; j < TRACK_TPL_SIZE; j++) {
+            const int yy = ncc_sample_pos(y0, ch, j, fh);
+            const uint8_t *row = ctx->roi + (size_t)(yy - ctx->roi_y) * (size_t)ctx->roi_w;
+            for (int i = 0; i < TRACK_TPL_SIZE; i++) {
+                const int xx = ncc_sample_pos(x0, cw, i, fw);
+                lum[j * TRACK_TPL_SIZE + i] = row[xx - ctx->roi_x];
             }
-            lum[j * TRACK_TPL_SIZE + i] = (uint8_t)patch_luma(row + (size_t)xx * 2u);
+        }
+        if (ctx->roi_calls < 0xFFFFu) {
+            ctx->roi_calls++;
+        }
+    } else {
+        for (int j = 0; j < TRACK_TPL_SIZE; j++) {
+            int yy = y0 + (j * ch + ch / 2) / TRACK_TPL_SIZE;
+            if (yy < 0) {
+                yy = 0;
+            } else if (yy >= fh) {
+                yy = fh - 1;
+            }
+            const uint8_t *row = rgb565 + (size_t)yy * (size_t)fw * 2u;
+            for (int i = 0; i < TRACK_TPL_SIZE; i++) {
+                int xx = x0 + (i * cw + cw / 2) / TRACK_TPL_SIZE;
+                if (xx < 0) {
+                    xx = 0;
+                } else if (xx >= fw) {
+                    xx = fw - 1;
+                }
+                lum[j * TRACK_TPL_SIZE + i] = (uint8_t)patch_luma(row + (size_t)xx * 2u);
+            }
         }
     }
     return zncc(ctx->ref.tpl, ctx->ref.tpl_norm, lum);
@@ -848,11 +921,12 @@ static void verify_cand(const struct track_ctx_s *ctx, const uint8_t *rgb565, tr
     const int y0 = ph / TRACK_CROP_DIV;
     resample_lum(ctx->patch, TRACK_PATCH_STRIDE, x0, y0, pw - 2 * x0, ph - 2 * y0, lum);
     cand->ncc = zncc(ctx->ref.tpl, ctx->ref.tpl_norm, lum);
-    cand->hist = track_ref_hist_match(&ctx->ref, ctx->patch, (uint16_t)pw, (uint16_t)ph);
+    cand->hist = track_ref_hist_match_stride(&ctx->ref, ctx->patch, (uint16_t)pw,
+                                             (uint16_t)ph, TRACK_PATCH_STRIDE);
 }
 
 /* 在 [−range, +range] 内按 step 扫位置（原始分辨率整像素），ZNCC 最高的留下。 */
-static void search_pos(const struct track_ctx_s *ctx, const uint8_t *rgb565, track_cand_t *cand,
+static void search_pos(struct track_ctx_s *ctx, const uint8_t *rgb565, track_cand_t *cand,
                        int range, int step, bool fast)
 {
     const int cx = (int)cand->x + (int)cand->bw / 2;
@@ -893,7 +967,7 @@ static void search_pos(const struct track_ctx_s *ctx, const uint8_t *rgb565, tra
 }
 
 /* 中心不动，在当前尺度的上下各一档里取 ZNCC 最高的。 */
-static void search_scale(const struct track_ctx_s *ctx, const uint8_t *rgb565, track_cand_t *cand, bool fast)
+static void search_scale(struct track_ctx_s *ctx, const uint8_t *rgb565, track_cand_t *cand, bool fast)
 {
     static const float s_factors[4] = { 0.87f, 0.93f, 1.07f, 1.15f };
     const int cx = (int)cand->x + (int)cand->bw / 2;
@@ -946,7 +1020,7 @@ static void search_scale(const struct track_ctx_s *ctx, const uint8_t *rgb565, t
  * 会卡在"位置按旧尺度对准"的局部最优里。
  * 位置步长随框尺寸放大：大框上偏移 2px 对 ZNCC 几乎没有影响，扫得再细
  * 也是白费。 */
-static void search_scale_pos(const struct track_ctx_s *ctx, const uint8_t *rgb565, track_cand_t *cand,
+static void search_scale_pos(struct track_ctx_s *ctx, const uint8_t *rgb565, track_cand_t *cand,
                              int range, int step)
 {
     static const float s_factors[5] = { 1.00f, 0.87f, 0.93f, 1.07f, 1.15f };
@@ -1002,12 +1076,75 @@ static void search_scale_pos(const struct track_ctx_s *ctx, const uint8_t *rgb56
     cand->ncc = best;
 }
 
+/* 把候选周围细化搜索可能访问的区域转成 luma8 填进 ROI 缓存。
+ * 矩形取候选初始中心 ±(range + ceil(尺度上限边长/2) + 3)：覆盖
+ * search_scale_pos 的 5 档尺度与 ±range 位置网格、search_pos(±1) 与取整余量。
+ * 四边裁到帧内；装不下、为空或未设置缓存都让 roi_valid=false，后续
+ * cand_ncc_fast 整次回退原帧路径（语义不变）。 */
+static void roi_prepare(struct track_ctx_s *ctx, const uint8_t *rgb565,
+                        const track_cand_t *cand, int range, int step)
+{
+    ctx->roi_valid = false;
+    (void)step; /* 位置网格总偏移不超过 range，矩形估算不需要 step */
+    if (ctx->roi == NULL || ctx->roi_bytes == 0) {
+        return;
+    }
+    const int fw = (int)ctx->frame_w;
+    const int fh = (int)ctx->frame_h;
+    const int cx = (int)cand->x + (int)cand->bw / 2;
+    const int cy = (int)cand->y + (int)cand->bh / 2;
+    const int wmax = (int)ceilf((float)cand->bw * 1.15f);
+    const int hmax = (int)ceilf((float)cand->bh * 1.15f);
+    const int half_w = range + wmax / 2 + 3;
+    const int half_h = range + hmax / 2 + 3;
+    int x0 = cx - half_w;
+    int y0 = cy - half_h;
+    int x1 = cx + half_w;
+    int y1 = cy + half_h;
+    if (x0 < 0) {
+        x0 = 0;
+    }
+    if (y0 < 0) {
+        y0 = 0;
+    }
+    if (x1 > fw) {
+        x1 = fw;
+    }
+    if (y1 > fh) {
+        y1 = fh;
+    }
+    if (x1 <= x0 || y1 <= y0) {
+        return;
+    }
+    const int rw = x1 - x0;
+    const int rh = y1 - y0;
+    if ((size_t)rw * (size_t)rh > ctx->roi_bytes) {
+        return;
+    }
+    /* 逐行连续读原帧；填充用的是同一个 patch_luma，与 cand_ncc_fast 直读
+     * 帧时逐点同源，缓存开/关的 ZNCC 结果才能完全一致。 */
+    const size_t stride = (size_t)fw * 2u;
+    for (int j = 0; j < rh; j++) {
+        const uint8_t *src = rgb565 + (size_t)(y0 + j) * stride + (size_t)x0 * 2u;
+        uint8_t *dst = ctx->roi + (size_t)j * (size_t)rw;
+        for (int i = 0; i < rw; i++) {
+            dst[i] = (uint8_t)patch_luma(src);
+            src += 2;
+        }
+    }
+    ctx->roi_x = x0;
+    ctx->roi_y = y0;
+    ctx->roi_w = rw;
+    ctx->roi_h = rh;
+    ctx->roi_valid = true;
+}
+
 /* 位置 + 尺度细化。
  * 反投影只认颜色：分不出"参考图自带的背景边角"和"画面背景"，对比度最优的
  * 框会系统性偏小一档，中心也只准到半分辨率网格的 2px；模板 ZNCC 对这两样
  * 都敏感（白条错开 2px 就掉到 0.5 以下），用它把框拉回参考图的构图。
  * 搜索范围按框尺寸放大：用户裁图时目标未必正好居中。 */
-static void refine_local(const struct track_ctx_s *ctx, const uint8_t *rgb565, track_cand_t *cand)
+static void refine_local(struct track_ctx_s *ctx, const uint8_t *rgb565, track_cand_t *cand)
 {
     int range = (int)cand->bw / 8;
     if (range < 4) {
@@ -1020,6 +1157,7 @@ static void refine_local(const struct track_ctx_s *ctx, const uint8_t *rgb565, t
         step = 2;
     }
 
+    roi_prepare(ctx, rgb565, cand, range, step);
     search_scale_pos(ctx, rgb565, cand, range, step);
     search_pos(ctx, rgb565, cand, 1, 1, true);
     /* 尺度再走两轮：跟踪态里对比度常把框缩到 0.8 倍，一轮只够拉回 1.15 倍。 */
@@ -1217,6 +1355,8 @@ esp_err_t track_process(track_ctx_t *ctx, const uint8_t *rgb565, uint16_t w, uin
     out->prof_verify_us = 0;
     out->prof_refine_us = 0;
     out->prof_refine_calls = 0;
+    out->prof_roi_calls = 0;
+    ctx->roi_calls = 0;
 
     if (!ctx->has_ref || ctx->state == TRACK_STATE_IDLE) {
         out->state = TRACK_STATE_IDLE;
@@ -1478,5 +1618,6 @@ esp_err_t track_process(track_ctx_t *ctx, const uint8_t *rgb565, uint16_t w, uin
     out->vx = ctx->vx;
     out->vy = ctx->vy;
     out->lost_frames = ctx->lost_frames;
+    out->prof_roi_calls = ctx->roi_calls;
     return ESP_OK;
 }
