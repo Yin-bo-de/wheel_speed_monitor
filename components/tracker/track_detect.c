@@ -1150,7 +1150,10 @@ static void refine_local(struct track_ctx_s *ctx, const uint8_t *rgb565, track_c
     search_pos(ctx, rgb565, cand, 1, 1, true);
     /* 尺度再走两轮：跟踪态里对比度常把框缩到 0.8 倍，一轮只够拉回 1.15 倍。
      * M5-c 曾试过合并为单轮/去掉末尾精确收口，宽范围合成场景对拍出现框尺寸
-     * 最多差 6px、中心差 >1px、34px 目标漏锁等回归，故两项精简均已回退。 */
+     * 最多差 6px、中心差 >1px、34px 目标漏锁等回归，故两项精简均已回退。
+     * M5-d 的 search_scale_pos 粗到细（粗网格 2*step + 细层 ±step 3×3）同样
+     * 在宽范围 probe 对拍中因窄峰/近并列多解出现大量中心差 >1px、框尺寸差
+     * >2px（部分变体还漏锁），未达精度线，已放弃并保留全网格实现。 */
     search_scale(ctx, rgb565, cand, true);
     search_scale(ctx, rgb565, cand, true);
 

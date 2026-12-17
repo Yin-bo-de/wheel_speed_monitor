@@ -40,3 +40,14 @@
 - 根因：`track_ctl_update` 里还有独立旧门 `res->score < min_score(0.3)` 当丢失处理并清 `primed`；M2 后综合分放行的有效帧 score 可低到硬下限（约 0.12–0.29），被 ctl 二次否决 → holding 且下一帧只预热不积分。
 - 做法：删掉 `track_ctl_cfg_t.min_score` 与 score 判断，云台只看 `res->valid`（tracker 门限的唯一出口）；`test_track_ctl` 改成正向回归（valid=true、score=0.05 仍 active 且第二帧驱动积分）。
 - 验证/参考：tests/native/test_track_ctl.c；components/tracker/track_ctl.c、track_ctl.h。
+
+### EXP-20261217-09 track_detect 的 patch 行距固定 96 字节，hist 匹配必须用带 stride 的接口
+- 现象：同一 40×40 patch 行尾 padding 填 0xAA/0x00 时 `track_ref_hist_match` 得 0.751/0.960（正确 dense 0.921）；新加的上下文等价性测试偶发失败（约 15%）。
+- 根因：`verify_cand` 把 `ctx->patch` 交给 `track_ref_hist_match` 后按 `w*2` 行距读，而 patch 行距固定 `TRACK_PATCH_STRIDE=96`；`pw<48` 时错行并读到未初始化的行尾 padding（`track_init` 只清 ctx 结构、不清 patch 区）。
+- 做法：新增 `track_ref_hist_match_stride(ref, buf, w, h, stride_bytes)`，原四参接口改为 `stride=w*2` 薄封装，`verify_cand` 传 `TRACK_PATCH_STRIDE`；固定行距缓冲必须核对读取端 stride。
+- 验证：test_hist_match_stride、test_patch_padding_independent（0xAA vs 0x00 逐帧一致）。参考：components/tracker/track_ref.c、track_detect.c。
+
+### EXP-20261217-10 refine_local 的精确 3×3 收口、两轮 search_scale 与全网格搜索不能省
+- 结论：去掉末尾精确 3×3 收口或把 `search_scale` 两轮并一轮，宽范围合成 probe（2245 位置）出现框尺寸差最多 6px、中心差 >1px、34px 目标漏锁；`search_scale_pos` 粗到细（2×step 粗网格 + 3×3 细层等 5 种变体，334 位置/2076 帧）因 ZNCC 峰宽约 2px 且有近并列局部极值，36–151/334 位置超 1px/2px 容差（部分变体漏锁）。
+- 做法：三项精简全部放弃，`refine_local` 保持原实现；改 refine 搜索路径的验收判据用宽位置 probe：状态一致 + 中心 ≤1px + 框尺寸 ≤2px。
+- 验证：test_refine_accuracy_against_baseline（对旧基线 0.01px）、`prof_zncc_calls` 诊断计数。参考：components/tracker/track_detect.c refine_local 注释；progress/Tracker_progress.md 第 14 节。

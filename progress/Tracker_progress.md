@@ -142,7 +142,21 @@ v1.10.1 真机日志：M1a 生效（prealloc ok，int_free 131823 / int_largest 
 - **M2 综合评分门限**（`track_detect.c`，无新增配置项）：三项硬与门改为「单项硬下限（基准门限 ×0.5）+ 加权综合分（score 0.25 / ncc 0.45 / hist 0.30）≥ 三项门限的同一加权和」；原来三个门限值照旧生效，旧 NVS 不用迁移。`cands_rank` 预筛改为硬下限为主、保留旧 score 门限兜底（粗扫阶段 ncc 未细化会偏低）。SEARCH 加 ratio test（第二通过候选与 best 综合分差 <0.05 判歧义不锁）、连续命中位置一致性（跳变 >2×框尺寸计数重算）；TRACK/LOST 加运动残差门控（偏离预测中心 > max(1×框尺寸, 24px) 判未命中）。候选统一夹取移到初次 verify 之前修掉指标与框不一致。
 - **M3 颜色容忍**（`track_ref.c`）：`accumulate()` 软分箱——自身 bin 全权重，H±1（环绕）/S±1/V±1 各 1/4；参考图建模与 `track_ref_hist_match` 共用同一核，`track_ref_backproject` 仍单次查表；`track_ref_t` 无新字段。
 - 宿主测试 17/17 通过：track_detect 18 个用例（新增 `test_ambiguous_targets_not_locked`、`test_jumping_hits_do_not_lock`、`test_motion_jump_rejected`、`test_combo_compensates_low_score`，旧代码上 4 个全部复现失败）；track_ref 7 个用例（新增 `test_exposure_shift_robustness`，旧代码 hist 0.088 / 反投影 0，新代码 0.24–0.29 / 63）。`idf.py build` 零告警，版本 1.11.0。待真机确认：同样场景下 ncc 高而 score 低时不再丢锁、丢锁后 SEARCH 能更快重锁。
-- **v1.11.1 回归修复**：真机反馈锁定后云台几乎不跟、要挪到边缘才动。根因是 `track_ctl_update()` 还保留独立旧门 `res->score < cfg->min_score(0.3)` 当丢失处理并清 `primed`；M2 之后综合分放行的有效帧 score 可低到硬下限（约 0.12–0.29），被 ctl 二次否决 → holding 且下一帧只预热不积分。修法：删掉 `track_ctl_cfg_t.min_score` 与该条件，云台只看 `res->valid`（tracker 门限的唯一出口）；`test_track_ctl` 改成低 score 有效帧仍驱动积分的正向回归。宿主机 17/17，固件 1.11.1 零告警。
+- **v1.11.1 回归修复**：真机反馈锁定后云台几乎不跟、要挪到边缘才动。根因是 `track_ctl_update()` 还保留独立旧门 `res->score < cfg->min_score(0.3)` 当丢失处理并清 `primed`；M2 之后综合分放行的有效帧 score 可低到硬下限（约 0.12–0.29），被 ctl 二次否决 → holding 且下一帧只预热不积分。修法：删掉 `track_ctl_cfg_t.min_score` 与该条件，云台只看 `res->valid`（tracker 门限的唯一出口）；`test_track_ctl` 改成低 score 有效帧仍驱动积分的正向回归。宿主机 17/17，固件 1.11.1 零告警；2026-12-17 用户确认真机验证 OK。
+
+### 14. 性能深化 M1b / M4 / M5（v1.11.2–v1.11.6，宿主机验证通过，待真机复测）
+
+2026-12-17 用户确认 v1.11.1 真机验证 OK 后，按 `docs/2026-12-17-物体跟随性能深化实施计划.md` 实施（提交 `dc8900d`、`b573145`、`53282af`、`16e280d`、`924b7f9`）：
+
+- **M1b ROI 缓存进内部 SRAM（v1.11.2）**：新增可选接口 `track_set_roi_cache(ctx, buf, bytes)`（NULL/0 关闭，行为与未设置完全一致）；`bench_track_start` 在 ctx 预分配后申请 12 KiB 内部 SRAM（独立启动日志 `track roi cache 12288 B ok/failed int_free=... int_largest=...`），`ctx_rebuild` 重新挂接；`refine_local` 开头 `roi_prepare` 把候选周围转 luma8 填缓存，`cand_ncc_fast` 每次调用按采样点包围盒判断命中，否则整次回退原帧路径；`track_result_t.prof_roi_calls` 与 `track 5s mem:` 日志新增 `roi_n`。宿主新增 5 用例（等价性、小缓冲回退、边缘/缩放回退、关闭与参数、命中率）：48px 锁定后 141 次 fast ZNCC 全部命中。
+- **顺带修 hist 行距 bug**：`verify_cand` 调 `track_ref_hist_match` 时按 `w*2` 行距读 `ctx->patch`，而 patch 行距固定 `TRACK_PATCH_STRIDE=96`，`pw<48` 时错行并读到未初始化 padding（同一 40×40 patch padding 0xAA/0x00 得 hist 0.751/0.960，正确 dense 0.921）。新增 `track_ref_hist_match_stride(..., stride_bytes)`，原接口变 `stride=w*2` 薄封装，`verify_cand` 传 `TRACK_PATCH_STRIDE`。**真机 hist 数值会因此变化（更准），此前 M2 门限余量被这个 bug 压低。**
+- **M4 ZNCC 整数化（v1.11.3）**：`track_ref_t` 加 `tpl_sum`/`tpl_sq_sum`（按最终 `tpl[]` 计算），新建 `track_ncc.c/.h` 提供标量 `track_ncc_score`（int32 累加 sumL/sumL2/sumLT，收口一次 sqrtf/除法）；宿主 240 组随机对拍误差 ≤1e-4，`test_frame_budget` TRACK 平均 0.268→0.224ms。S3 SIMD 未做。
+- **M5-a px_bin 倒数 LUT（v1.11.4）**：`px_bin` 两处整数除法换 256 项定点倒数表乘法 + 无分支 ±1 修正，公开 `track_ref_px_bin`；宿主穷举 0x0000..0xFFFF 全部 65536 值与旧除法 100% 相等。宿主 x86 测耗时略升（有硬件除法），收益看真机 `integ`。
+- **M5-b box_contrast Q10 定点（v1.11.5）**：新 `track_fast_math.h` 的 `track_contrast_q10`、`track_cand_t.contrast_q10`（int32），排序/细化比较点同步；宿主 1 万组随机对拍误差 ≤1 刻度、1 万对排序一致。
+- **M5-c 精简回退（v1.11.6）**：试过「去 refine_local 末尾精确 3×3 收口」「search_scale 两轮合一轮」，宽范围 probe（2245 位置）显示单轮 scale 框尺寸最多差 6px、去精确收口使 34px 漏锁/边缘位移，按「不接受精度回退」两项均回退；保留 `track_result_t.prof_zncc_calls` 诊断计数与 `test_refine_accuracy_against_baseline`（覆盖 probe 暴露过差异的位置，对旧基线 0.01px 容差）。
+- **M5-d 放弃**：`search_scale_pos` 粗到细（2×step 粗网格 + 细层 3×3 等 5 种变体，334 位置/2076 帧 probe）因 ZNCC 峰宽约 2px 且多近并列极值，36–151/334 位置中心 >1px 或尺寸 >2px（部分变体漏锁），全部不达标，保留全网格实现（refine_local 注释记结论）。
+
+宿主测试 ctest 17/17（track_detect 28 用例、track_ref 9 用例），固件编译通过（v1.11.6）。**真机待验证**（板子没接，未烧录）：启动 `track roi cache 12288 B ok` 与内存余量（预估 int_free ~41→~29KB、int_largest ~19→~7KB，过紧改 8 KiB）；`roi_n` 覆盖；`refine`/`integ`/`coarse` 均值相对 v1.11.1 变化；hist 修复后 hist 值与锁定行为、M2 门限余量；无分配失败/重启。
 
 ---
 
