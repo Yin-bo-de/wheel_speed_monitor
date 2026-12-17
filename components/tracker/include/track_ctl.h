@@ -25,7 +25,6 @@ typedef struct {
     float    max_rate_dps;  /* 目标角最大变化速率 度/秒 */
     float    deadband_px;   /* 像素死区 */
     float    max_angle_deg; /* 目标角限幅 ± */
-    float    min_score;     /* 置信度低于它视为无效 */
     uint32_t hold_ms;       /* 保留字段：丢失保持时长 */
 } track_ctl_cfg_t;
 
@@ -46,7 +45,8 @@ typedef struct {
 void track_ctl_default_cfg(track_ctl_cfg_t *cfg);
 void track_ctl_reset(track_ctl_t *c, float yaw_deg, float pitch_deg);
 
-/* 每帧调用一次。res 无效或 score 低于 min_score 时 holding=true、目标角
+/* 每帧调用一次。丢失判定只看 res == NULL || !res->valid（valid 已是跟踪器
+ * 门限的结果，本层不按单项 score 二次否决）。丢失时 holding=true、目标角
  * 原样保持（不归零），并作废导数状态，恢复时重新预热。 */
 void track_ctl_update(track_ctl_t *c, const track_ctl_cfg_t *cfg, const track_result_t *res,
                       uint16_t frame_w, uint16_t frame_h, uint32_t now_ms, track_ctl_out_t *out);

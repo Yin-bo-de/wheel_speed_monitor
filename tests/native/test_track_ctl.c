@@ -197,27 +197,25 @@ static void test_hold_when_lost(void)
         TEST_ASSERT_EQUAL_FLOAT(pitch, out.pitch_deg);
     }
 
-    /* 置信度低于 min_score 同样按丢失处理 */
-    r.valid = true;
-    r.score = cfg.min_score - 0.01f;
-    track_ctl_update(&c, &cfg, &r, FW, FH, now, &out);
-    now += 33;
-    TEST_ASSERT_TRUE(out.holding);
-    TEST_ASSERT_EQUAL_FLOAT(yaw, out.yaw_deg);
-
     /* res 为空 */
     track_ctl_update(&c, &cfg, NULL, FW, FH, now, &out);
     now += 33;
     TEST_ASSERT_TRUE(out.holding);
     TEST_ASSERT_EQUAL_FLOAT(yaw, out.yaw_deg);
 
-    /* 恢复：重新预热一拍（不跳），再动 */
-    r.score = 0.8f;
+    /* 综合分语义下 valid=true 但单项 score 很低仍是合法结果：
+     * 不按 score 二次否决，必须 active；丢失清 primed 后第一帧只预热，
+     * 第二帧角度就要动 */
+    r.valid = true;
+    r.score = 0.05f;
     track_ctl_update(&c, &cfg, &r, FW, FH, now, &out);
+    TEST_ASSERT_TRUE(out.active);
     TEST_ASSERT_FALSE(out.holding);
-    TEST_ASSERT_EQUAL_FLOAT(yaw, out.yaw_deg);
+    TEST_ASSERT_EQUAL_FLOAT(yaw, out.yaw_deg); /* 预热拍不跳 */
     now += 33;
     track_ctl_update(&c, &cfg, &r, FW, FH, now, &out);
+    TEST_ASSERT_TRUE(out.active);
+    TEST_ASSERT_FALSE(out.holding);
     TEST_ASSERT_TRUE(out.yaw_deg > yaw);
 }
 

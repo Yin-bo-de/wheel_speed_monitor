@@ -31,7 +31,6 @@ void track_ctl_default_cfg(track_ctl_cfg_t *cfg)
     cfg->max_rate_dps = 90.0f;
     cfg->deadband_px = 4.0f;
     cfg->max_angle_deg = 60.0f;
-    cfg->min_score = 0.3f;
     cfg->hold_ms = 300;
 }
 
@@ -59,8 +58,11 @@ void track_ctl_update(track_ctl_t *c, const track_ctl_cfg_t *cfg, const track_re
     out->active = false;
     out->holding = true;
 
-    if (res == NULL || !res->valid || res->score < cfg->min_score) {
-        /* 丢失：目标角原样保持。导数状态一并作废，否则恢复那一拍的
+    if (res == NULL || !res->valid) {
+        /* 丢失只看 valid（跟踪器门限已给出结论）。不再看 score：综合分语义下
+         * 某项单项 score 可能低于 0.3 仍是合法结果，这里二次否决会把状态机
+         * 拖成 holding 并清 primed，下一帧只重新预热不积分，云台基本不跟。
+         * 目标角原样保持。导数状态一并作废，否则恢复那一拍的
          * 误差变化率会把丢失期间的空档算进去，目标角猛跳一下。 */
         c->primed = false;
         return;

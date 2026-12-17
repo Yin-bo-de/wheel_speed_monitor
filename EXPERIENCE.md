@@ -34,3 +34,10 @@
 - 现象：追踪档（RGB565）叠加 JPEG 档验证过的 PLL 修复（VCO 606 / SYSCLK 30 / PCLK 10.11）后一帧不出，cam_hal 无 FB-OVF/FB-SIZE/EV-*-OVF 报错（传感器没往 DMA 送数）；跳过修复保持上游 PLL（VCO 160 / SYSCLK 16 / PCLK 8）立刻出帧，实测 8fps。
 - 根因/做法：该 PLL 组合只在 JPEG 验证过，RGB565 不成立（原因未查），CAM_OV5640_RAW_SKIP_PLL_FIX 固定跳过；要提 RGB565 帧率须另找参数上板实测。PCLK 保持 ~10–11MHz（20MHz 会因 Core1 抢占丢字节/花屏/NO-EOI），VTS 不能缩（984→492 会 FB-OVF 后连续取帧超时）。
 - 验证/参考：progress/Tracker_progress.md 第 10 节；components/camera_drv/camera_drv.c 头部注释。
+
+### EXP-20261217-08 M2 综合评分上线后 track_ctl 的旧 min_score 门把云台卡住
+- 场景：v1.11.0 M2 综合评分后走物体跟随云台闭环。
+- 现象：锁定后云台几乎不跟手，目标挪到画面边缘才动。
+- 根因：`track_ctl_update` 里还有独立旧门 `res->score < min_score(0.3)` 当丢失处理并清 `primed`；M2 后综合分放行的有效帧 score 可低到硬下限（约 0.12–0.29），被 ctl 二次否决 → holding 且下一帧只预热不积分。
+- 做法：删掉 `track_ctl_cfg_t.min_score` 与 score 判断，云台只看 `res->valid`（tracker 门限的唯一出口）；`test_track_ctl` 改成正向回归（valid=true、score=0.05 仍 active 且第二帧驱动积分）。
+- 验证/参考：tests/native/test_track_ctl.c；components/tracker/track_ctl.c、track_ctl.h。

@@ -142,6 +142,7 @@ v1.10.1 真机日志：M1a 生效（prealloc ok，int_free 131823 / int_largest 
 - **M2 综合评分门限**（`track_detect.c`，无新增配置项）：三项硬与门改为「单项硬下限（基准门限 ×0.5）+ 加权综合分（score 0.25 / ncc 0.45 / hist 0.30）≥ 三项门限的同一加权和」；原来三个门限值照旧生效，旧 NVS 不用迁移。`cands_rank` 预筛改为硬下限为主、保留旧 score 门限兜底（粗扫阶段 ncc 未细化会偏低）。SEARCH 加 ratio test（第二通过候选与 best 综合分差 <0.05 判歧义不锁）、连续命中位置一致性（跳变 >2×框尺寸计数重算）；TRACK/LOST 加运动残差门控（偏离预测中心 > max(1×框尺寸, 24px) 判未命中）。候选统一夹取移到初次 verify 之前修掉指标与框不一致。
 - **M3 颜色容忍**（`track_ref.c`）：`accumulate()` 软分箱——自身 bin 全权重，H±1（环绕）/S±1/V±1 各 1/4；参考图建模与 `track_ref_hist_match` 共用同一核，`track_ref_backproject` 仍单次查表；`track_ref_t` 无新字段。
 - 宿主测试 17/17 通过：track_detect 18 个用例（新增 `test_ambiguous_targets_not_locked`、`test_jumping_hits_do_not_lock`、`test_motion_jump_rejected`、`test_combo_compensates_low_score`，旧代码上 4 个全部复现失败）；track_ref 7 个用例（新增 `test_exposure_shift_robustness`，旧代码 hist 0.088 / 反投影 0，新代码 0.24–0.29 / 63）。`idf.py build` 零告警，版本 1.11.0。待真机确认：同样场景下 ncc 高而 score 低时不再丢锁、丢锁后 SEARCH 能更快重锁。
+- **v1.11.1 回归修复**：真机反馈锁定后云台几乎不跟、要挪到边缘才动。根因是 `track_ctl_update()` 还保留独立旧门 `res->score < cfg->min_score(0.3)` 当丢失处理并清 `primed`；M2 之后综合分放行的有效帧 score 可低到硬下限（约 0.12–0.29），被 ctl 二次否决 → holding 且下一帧只预热不积分。修法：删掉 `track_ctl_cfg_t.min_score` 与该条件，云台只看 `res->valid`（tracker 门限的唯一出口）；`test_track_ctl` 改成低 score 有效帧仍驱动积分的正向回归。宿主机 17/17，固件 1.11.1 零告警。
 
 ---
 
