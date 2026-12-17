@@ -336,6 +336,55 @@ static void test_exposure_shift_robustness(void)
     TEST_ASSERT_TRUE(track_ref_backproject(&ref, get_px(bright, REF_W, 23, 23)) > 30);
 }
 
+/* 旧版 px_bin（两处 C 整数除法）留作参考实现：LUT 版必须对全部 65,536
+ * 个 RGB565 取值与它逐值相等，包括负被除数的向零截断。 */
+static uint32_t px_bin_division_ref(uint16_t px)
+{
+    uint32_t r = (px >> 11) & 0x1Fu;
+    uint32_t g = (px >> 5) & 0x3Fu;
+    uint32_t b = px & 0x1Fu;
+    r = (r << 3) | (r >> 2);
+    g = (g << 2) | (g >> 4);
+    b = (b << 3) | (b >> 2);
+
+    uint32_t mx = (r > g) ? ((r > b) ? r : b) : ((g > b) ? g : b);
+    uint32_t mn = (r < g) ? ((r < b) ? r : b) : ((g < b) ? g : b);
+    uint32_t d = mx - mn;
+
+    int32_t h = 0;
+    if (d != 0u) {
+        int32_t num;
+        int32_t base;
+        if (mx == r) {
+            num = (int32_t)g - (int32_t)b;
+            base = 0;
+        } else if (mx == g) {
+            num = (int32_t)b - (int32_t)r;
+            base = 512;
+        } else {
+            num = (int32_t)r - (int32_t)g;
+            base = 1024;
+        }
+        h = base + (num * 256) / (int32_t)d;
+        h &= 1535;
+    }
+    uint32_t hb = ((uint32_t)h * 683u) >> 16;
+    uint32_t sb = (mx == 0u) ? 0u : (((d * 255u) / mx) >> 5);
+    uint32_t vb = mx >> 6;
+    return (hb << 5) | (sb << 2) | vb;
+}
+
+/* 8. 倒数 LUT 版 px_bin 必须与旧整数除法逐值完全一致：穷举全部 RGB565。 */
+static void test_px_bin_lut_matches_division(void)
+{
+    for (uint32_t px = 0; px <= 0xFFFFu; px++) {
+        const uint32_t expected = px_bin_division_ref((uint16_t)px);
+        const uint32_t actual = track_ref_px_bin((uint16_t)px);
+        TEST_ASSERT_EQUAL_UINT32(expected, actual);
+        TEST_ASSERT_TRUE(actual < TRACK_HIST_BINS);
+    }
+}
+
 NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_build_ball_features, "test_build_ball_features", __LINE__);
     UnityDefaultTestRun(test_hist_match, "test_hist_match", __LINE__);
@@ -345,4 +394,5 @@ NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_noise_image_not_distinct, "test_noise_image_not_distinct", __LINE__);
     UnityDefaultTestRun(test_multi_color_texture_distinct, "test_multi_color_texture_distinct", __LINE__);
     UnityDefaultTestRun(test_exposure_shift_robustness, "test_exposure_shift_robustness", __LINE__);
+    UnityDefaultTestRun(test_px_bin_lut_matches_division, "test_px_bin_lut_matches_division", __LINE__);
 )

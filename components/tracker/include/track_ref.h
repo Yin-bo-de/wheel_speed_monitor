@@ -53,6 +53,10 @@ typedef struct {
  * 交给 track_detect：纯色或纯噪声的图只会让云台乱转。 */
 esp_err_t track_ref_build(const uint8_t *rgb565, uint16_t w, uint16_t h, track_ref_t *out);
 
+/* RGB565 → 直方图 bin（0..TRACK_HIST_BINS-1）。参考图建模与 patch 匹配
+ * 共用这一实现；暴露出来也供宿主穷举回归对拍。 */
+uint32_t  track_ref_px_bin(uint16_t rgb565_px);
+
 /* 单像素反投影：返回 lut 里的置信度 0..255。 */
 uint8_t   track_ref_backproject(const track_ref_t *ref, uint16_t rgb565_px);
 
