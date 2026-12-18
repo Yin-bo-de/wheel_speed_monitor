@@ -27,6 +27,13 @@
 extern "C" {
 #endif
 
+/* 追踪档强制采集分辨率（bench_cam 与 bench_track 共用同源常量）。
+ * 默认 VGA 640×480 RGB565：搜索仍按 1/4 分辨率 160×120 做（tracker ds=4），
+ * 预览缩到 160×120（4×4 盒式平均），编码成本与 QVGA 持平。
+ * 改回 CFG_CAM_RES_QVGA 即一键回退 QVGA 追踪档：tracker 自动回到 ds=2、
+ * 预览回到 2×2、原始槽/编码缓冲随分辨率自动缩回，无需改 tracker/NVS。 */
+#define TRACK_CAM_RES CFG_CAM_RES_VGA
+
 typedef enum {
     BENCH_CAM_STREAM_OK = 0,
     BENCH_CAM_STREAM_BUSY, /* 已有客户端 */
@@ -125,6 +132,10 @@ void bench_cam_set_track_box(bool valid, float cx, float cy, float w, float h);
 
 /* 最近一次追踪档预览编码耗时（微秒），供 tracker 遥测展示。 */
 uint32_t bench_cam_track_encode_us(void);
+/* 最近一次追踪档原始帧拷贝（换字节序）与预览预缩（build_preview）耗时
+ * （微秒），供 tracker 5 秒诊断日志做窗口平均。 */
+uint32_t bench_cam_track_copy_us(void);
+uint32_t bench_cam_track_scale_us(void);
 /* 当前是否真的处在追踪档（RGB565 已生效），流任务据此决定发送节奏。 */
 bool bench_cam_track_mode_active(void);
 

@@ -3,7 +3,7 @@
  *
  * 任务循环（track_task，Core0/优先级 4）：
  *   1. 读配置与参考图状态 → 决定要不要让相机进追踪档；档位被别处关掉就重新置位。
- *      （追踪档的分辨率由 bench_cam 强制成 QVGA，退出后自动还原。）
+ *      （追踪档的分辨率由 bench_cam 强制成 TRACK_CAM_RES，默认 VGA，退出后自动还原。）
  *   2. 取云台接管（跟随来源切到物体跟随时，track_ctl 从当前舵机角度起算）。
  *   3. 落参考图交接（ctx 随帧尺寸创建，参考图可能先于 ctx 到）。
  *   4. acquire 一帧 RGB565 → track_process → 把检测框交给 bench_cam → track_ctl_update
@@ -78,13 +78,17 @@ static SemaphoreHandle_t s_cfg_mutex;
 static void *s_ctx_prealloc;
 static size_t s_ctx_prealloc_size;
 
-/* 追踪档固定 QVGA（bench_cam 强制），预分配按这个尺寸算 */
-#define TRACK_CTX_PREALLOC_W 320u
-#define TRACK_CTX_PREALLOC_H 240u
+/* 追踪档固定 TRACK_CAM_RES（bench_cam 强制，默认 VGA 640×480），预分配按这个
+ * 尺寸算。ds=4 下积分图仍是 161×121，track_ctx_size(640,480) 与 320×240 相同
+ * （约 84KB），内部 SRAM 占用不变。 */
+#define TRACK_CTX_PREALLOC_W 640u
+#define TRACK_CTX_PREALLOC_H 480u
 
 /* 细化 ROI 缓存：细化阶段把候选周围 luma8 拷进内部 SRAM，避开 PSRAM 稀疏读。
  * 12KiB 在跟踪态 int_largest≈19KB 之下留 ~7KB 碎片余量；申请失败只是不享受
- * 缓存，tracker 会完整回退原帧路径，不影响判定语义。设 0 即关闭该功能。 */
+ * 缓存，tracker 会完整回退原帧路径，不影响判定语义。设 0 即关闭该功能。
+ * VGA 下 80–120px 大框超出 12KiB 估算上限（roi_prepare 自动失效），只是回退
+ * 原帧路径、结果不变，不是错误。 */
 #define TRACK_ROI_CACHE_BYTES 12288u
 static uint8_t *s_roi_cache;
 static size_t s_roi_cache_size;
@@ -372,9 +376,9 @@ bool bench_track_ref_jpeg(const uint8_t **jpg, size_t *len)
 
 /* ---- ctx ---- */
 
-/* 帧尺寸变了就按新尺寸重开 ctx（320×240 约 84KB），旧块先放掉再分配，
- * 避免两代 ctx 同时占着。优先吃启动时预分配的内部 SRAM 块，其次现试内部堆，
- * 都不行才回退 PSRAM。 */
+/* 帧尺寸变了就按新尺寸重开 ctx（640×480 约 84KB：ds=4 积分图仍 160×120，与
+ * 320×240 同大小），旧块先放掉再分配，避免两代 ctx 同时占着。优先吃启动时
+ * 预分配的内部 SRAM 块，其次现试内部堆，都不行才回退 PSRAM。 */
 static bool ctx_rebuild(void **mem, track_ctx_t **ctx, uint16_t w, uint16_t h,
                         const track_cfg_t *cfg)
 {
@@ -397,7 +401,7 @@ static bool ctx_rebuild(void **mem, track_ctx_t **ctx, uint16_t w, uint16_t h,
         internal = true;
     } else {
         if (s_ctx_prealloc != NULL) {
-            /* 实际帧尺寸超出预分配（不应发生，追踪档固定 QVGA）：块用不上，还回内部堆 */
+            /* 实际帧尺寸超出预分配（不应发生，追踪档固定 TRACK_CAM_RES）：块用不上，还回内部堆 */
             heap_caps_free(s_ctx_prealloc);
             s_ctx_prealloc = NULL;
             s_ctx_prealloc_size = 0;
@@ -472,6 +476,9 @@ static void track_task(void *arg)
     uint64_t stat_int_free_sum = 0;
     uint64_t stat_int_largest_sum = 0;
     uint64_t stat_psram_free_sum = 0;
+    uint64_t stat_psram_largest_sum = 0;
+    uint64_t stat_copy_sum = 0;
+    uint64_t stat_scale_sum = 0;
     /* 状态切换单独打一行：锁上/丢失的瞬间带着分数，调门限和查丢失原因
      * 都靠它（5 秒日志只看得到窗口末尾的瞬时值）。 */
     track_state_t prev_state = TRACK_STATE_IDLE;
@@ -512,8 +519,8 @@ static void track_task(void *arg)
 
         /* 只有"选了物体跟随 + 已上传参考图"才把相机拉进追踪档；其余时间保持
          * JPEG 档，预览帧率不受影响。档位被别处关掉时这里重新置位。
-         * 追踪档的分辨率由 bench_cam 强制成 QVGA（配置不改，退出追踪自动还原），
-         * 这里不用再判断相机分辨率。 */
+         * 追踪档的分辨率由 bench_cam 强制成 TRACK_CAM_RES（默认 VGA，配置不改，
+         * 退出追踪自动还原），这里不用再判断相机分辨率。 */
         bool want = (cs.auto_src == CFG_AUTO_SRC_TRACK) && has_ref;
         if (want != bench_cam_track_mode()) {
             bench_cam_set_track_mode(want);
@@ -539,6 +546,9 @@ static void track_task(void *arg)
             stat_int_free_sum = 0;
             stat_int_largest_sum = 0;
             stat_psram_free_sum = 0;
+            stat_psram_largest_sum = 0;
+            stat_copy_sum = 0;
+            stat_scale_sum = 0;
             vTaskDelay(pdMS_TO_TICKS(TRACK_IDLE_POLL_MS));
             continue;
         }
@@ -617,13 +627,15 @@ static void track_task(void *arg)
             fps_t0 = t;
         }
 
-        /* 5 秒日志拆两行：串口单行太长会被截断（真机上 psram_free、int_largest
+        /* 5 秒日志拆三行：串口单行太长会被截断（真机上 psram_free、int_largest
          * 的后半截就丢过）。第一行是检测循环主状态：loop 是检测循环帧率，proc
          * 是 track_process 单帧耗时，enc 是发布任务最近一次预览编码耗时，
          * drops 是槽忙丢掉的采集帧。第二行是分阶段耗时与堆余量窗口平均，用来
          * 判断 PSRAM 访问是否真是耗时大头，以及内部 SRAM 还有多少余量可给工作
          * 缓冲；refine_n 是每帧 refine_local 平均调用次数，roi_n 是每帧
-         * cand_ncc_fast 命中 ROI 缓存的平均次数（验证缓存覆盖热点）。 */
+         * cand_ncc_fast 命中 ROI 缓存的平均次数（验证缓存覆盖热点）。第三行
+         * 是发布任务（Core1）的原始帧拷贝/预览预缩窗口平均耗时与 PSRAM 最大
+         * 连续块窗口平均（VGA 大缓冲分配是否吃得下靠它看）。 */
         stat_frames++;
         stat_proc_sum += proc_us;
         if (proc_us > stat_proc_max) {
@@ -638,6 +650,9 @@ static void track_task(void *arg)
         stat_int_free_sum += heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
         stat_int_largest_sum += heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
         stat_psram_free_sum += heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+        stat_psram_largest_sum += heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
+        stat_copy_sum += bench_cam_track_copy_us();
+        stat_scale_sum += bench_cam_track_scale_us();
         if (t - stat_t0 >= TRACK_STAT_WINDOW_MS) {
             uint32_t drops = bench_cam_raw_drops();
             const double inv_frames = 1.0 / (double)stat_frames;
@@ -662,6 +677,10 @@ static void track_task(void *arg)
                      (unsigned)(stat_int_free_sum / (uint64_t)stat_frames),
                      (unsigned)(stat_int_largest_sum / (uint64_t)stat_frames),
                      (unsigned)(stat_psram_free_sum / (uint64_t)stat_frames));
+            ESP_LOGI(TAG, "track 5s cam: copy=%.1fms scale=%.1fms psram_largest=%u",
+                     (double)stat_copy_sum * inv_frames / 1000.0,
+                     (double)stat_scale_sum * inv_frames / 1000.0,
+                     (unsigned)(stat_psram_largest_sum / (uint64_t)stat_frames));
             stat_t0 = t;
             stat_frames = 0;
             stat_proc_sum = 0;
@@ -675,6 +694,9 @@ static void track_task(void *arg)
             stat_int_free_sum = 0;
             stat_int_largest_sum = 0;
             stat_psram_free_sum = 0;
+            stat_psram_largest_sum = 0;
+            stat_copy_sum = 0;
+            stat_scale_sum = 0;
         }
 
         /* 丢帧计数由 bench_cam 持有，这里只读出来随状态一起出去（渲染侧不直接

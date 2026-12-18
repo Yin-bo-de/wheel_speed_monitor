@@ -64,8 +64,9 @@ static SemaphoreHandle_t s_lock;
 static cam_state_t s_state = CAM_IDLE;
 static uint32_t s_applied_policy = CFG_CAM_POLICY_ON_DEMAND;
 static uint32_t s_applied_res = CFG_CAM_RES_QVGA;
-/* 用户配置的分辨率。追踪档会把生效分辨率盖成 QVGA，配置本身不动（退出追踪
- * 后自动回到这里），遥测把两个值都报出去，页面设置表单回显用配置值。 */
+/* 用户配置的分辨率。追踪档会把生效分辨率盖成 TRACK_CAM_RES（默认 VGA），
+ * 配置本身不动（退出追踪后自动回到这里），遥测把两个值都报出去，页面设置
+ * 表单回显用配置值。 */
 static uint32_t s_cfg_res = CFG_CAM_RES_QVGA;
 static uint32_t s_applied_quality = 12; /* 用户配置值 */
 /* 自适应画质：帧率到下限仍拥堵时提高 quality 数值（压缩更强、帧更小），
@@ -164,19 +165,34 @@ static bool s_track_box_valid;
 static float s_track_box_cx, s_track_box_cy, s_track_box_w, s_track_box_h;
 /* 最近一次预览编码耗时（微秒），tracker 遥测读。归 s_lock。 */
 static uint32_t s_track_enc_us;
+/* 最近一次原始帧拷贝（换字节序）与预览预缩耗时（微秒），供 5 秒诊断日志做
+ * 窗口平均；沿用 s_track_enc_us 的锁约定。 */
+static uint32_t s_track_copy_us;
+static uint32_t s_track_scale_us;
 /* 预览编码分频（配置 track_stream_div）：每 N 帧编码一次。归 s_lock。 */
 static uint32_t s_track_enc_div = 1;
 static uint32_t s_track_enc_n;
-/* 追踪档预览固定缩到 1/2 再编码。真机实测 320×240 软件编码约 115ms，
- * 而一个采集帧只有 125ms：全尺寸编码会把发布任务占满，检测再并行也追不上。
- * 160×120 的编码耗时约 1/4，监看目标和绿框完全够用；快照仍按原始分辨率
- * 无框编码，不受这个缩放影响。 */
-#define TRACK_PREVIEW_SCALE 2
-/* 缩放后的预览缓冲（320×240 → 160×120，RGB565 小端）。 */
+/* 追踪档预览恒为 160×120：缩放倍数按帧宽推导（VGA 640→4×4 盒式平均，
+ * QVGA 回退 320→2×2）。真机实测 320×240 软件编码约 115ms，而一个采集帧
+ * 只有 125ms：全尺寸编码会把发布任务占满，检测再并行也追不上。缩到
+ * 160×120 后编码成本与帧尺寸无关，监看目标和绿框完全够用；快照仍按原始
+ * 分辨率无框编码，不受这个缩放影响。 */
+#define TRACK_PREVIEW_W 160
+
+/* 预览缩放倍数只取 2 或 4（盒式平均按 2 的幂移位舍入）：追踪档只有 VGA/QVGA
+ * 两档分辨率。 */
+static uint32_t preview_scale_for(uint16_t frame_w)
+{
+    uint32_t scale = (uint32_t)frame_w / TRACK_PREVIEW_W;
+    return scale >= 4u ? 4u : 2u;
+}
+
+/* 缩放后的预览缓冲（VGA 4×4 / QVGA 2×2 均缩到 160×120，RGB565 小端）。 */
 static uint8_t *s_prev_buf;
 static size_t s_prev_cap;
-/* 追踪档的编码暂存。QVGA q<=65 的 JPEG 远小于原始帧，但按原始帧大小分配
- * 可以省掉 fmt2jpg() 每帧 128KB 的内部堆分配；只在发布任务里读写。 */
+/* 追踪档的编码暂存（预览与快照共用）。预览 q<=65 的 JPEG 远小于原始帧，
+ * 但按原始帧大小分配可以省掉 fmt2jpg() 每帧 128KB 的内部堆分配；只在发布
+ * 任务里读写。 */
 static uint8_t *s_enc_buf;
 static size_t s_enc_cap;
 /* 追踪档的快照缓冲：发布任务自己用 fmt2jpg 编码的无框帧。/cam/snapshot 只读它，
@@ -271,7 +287,7 @@ static uint8_t soft_jpg_quality(uint32_t user_q)
     return (uint8_t)q;
 }
 
-/* 追踪档预览的软件编码封顶。320×240 的监看画面用不着近无损：q=65 已经能
+/* 追踪档预览的软件编码封顶。160×120 的监看画面用不着近无损：q=65 已经能
  * 看清目标和绿框，编码耗时约为 q=85 的一半、帧也小一半——追踪档的瓶颈
  * 本来就是每帧的软件编码。快照仍用用户画质，不在这里压。 */
 #define TRACK_PREVIEW_QUALITY_MAX 65
@@ -300,8 +316,9 @@ static bool raw_slots_alloc(uint32_t res)
     }
     size_t cap = camera_drv_max_raw(res);
     size_t snap_cap = pub_cap_for(res, true);
-    size_t prev_cap = (size_t)(camera_drv_width(res) / TRACK_PREVIEW_SCALE) *
-                      (size_t)(camera_drv_height(res) / TRACK_PREVIEW_SCALE) * 2u;
+    uint32_t prev_scale = preview_scale_for(camera_drv_width(res));
+    size_t prev_cap = (size_t)(camera_drv_width(res) / prev_scale) *
+                      (size_t)(camera_drv_height(res) / prev_scale) * 2u;
     uint8_t *b0 = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     uint8_t *b1 = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     uint8_t *snap = heap_caps_malloc(snap_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -350,6 +367,9 @@ static bool raw_slots_alloc(uint32_t res)
     s_snap_cap = snap_cap;
     s_snap_len = 0;
     s_snapshot_pending = false;
+    s_track_copy_us = 0;
+    s_track_scale_us = 0;
+    s_track_enc_us = 0;
     unlock();
 
     ESP_LOGI(TAG, "raw slots ready: %ux%u, %u B each", (unsigned)s_raw_w,
@@ -781,38 +801,51 @@ static inline void put_green(uint8_t *p)
     p[1] = 0x07;
 }
 
-/* 2×2 平均缩到 1/2 分辨率，顺带把绿框画进预览缓冲（坐标同样按比例缩）。
- * 只读原始槽，写入只落在预览缓冲：检测任务同一时间也在读这帧，互不影响。 */
+/* scale×scale 盒式平均缩到 1/scale 分辨率（VGA 4×4、QVGA 回退 2×2），顺带
+ * 把绿框画进预览缓冲（坐标同样按比例缩）。只读原始槽，写入只落在预览缓冲：
+ * 检测任务同一时间也在读这帧，互不影响。
+ * scale 只取 2 或 4：分量累加后按 scale² 的位宽舍入（2×2 用 +2>>2，与旧实现
+ * 逐位一致；4×4 用 +8>>4）。 */
 static void build_preview(const uint8_t *src, uint16_t sw, uint16_t sh, uint8_t *dst,
-                          bool box_valid, float cx, float cy, float bw, float bh)
+                          uint32_t scale, bool box_valid, float cx, float cy, float bw,
+                          float bh)
 {
-    const int dw = (int)(sw / TRACK_PREVIEW_SCALE);
-    const int dh = (int)(sh / TRACK_PREVIEW_SCALE);
+    if (scale != 2u && scale != 4u) {
+        return;
+    }
+    const int dw = (int)(sw / scale);
+    const int dh = (int)(sh / scale);
     if (dw <= 0 || dh <= 0) {
         return;
     }
     const size_t sstride = (size_t)sw * 2u;
     const size_t dstride = (size_t)dw * 2u;
+    /* 累加和上界：scale²×63 = 1008（4×4），uint32 不会溢出。 */
+    const uint32_t shift = (scale == 4u) ? 4u : 2u;
+    const uint32_t half = 1u << (shift - 1u);
 
     for (int y = 0; y < dh; y++) {
-        const uint8_t *r0 = src + (size_t)(y * TRACK_PREVIEW_SCALE) * sstride;
-        const uint8_t *r1 = r0 + sstride;
+        /* 行指针外提：每个输出行只算 scale 个输入行指针，内层不再重复乘行号。 */
+        const uint8_t *rows[4];
+        for (uint32_t sy = 0; sy < scale; sy++) {
+            rows[sy] = src + (size_t)((uint32_t)y * scale + sy) * sstride;
+        }
         uint8_t *d = dst + (size_t)y * dstride;
         for (int x = 0; x < dw; x++) {
-            const uint8_t *p0 = r0 + (size_t)(x * TRACK_PREVIEW_SCALE) * 2u;
-            const uint8_t *p1 = r1 + (size_t)(x * TRACK_PREVIEW_SCALE) * 2u;
-            /* 直接对 r5/g6/b5 分量求和再 >>2，避免逐像素还原成 888 的乘法。 */
-            uint32_t r = ((uint32_t)p0[1] >> 3) + ((uint32_t)p0[3] >> 3) +
-                         ((uint32_t)p1[1] >> 3) + ((uint32_t)p1[3] >> 3);
-            uint32_t g = ((((uint32_t)p0[1] & 7u) << 3) | ((uint32_t)p0[0] >> 5)) +
-                         ((((uint32_t)p0[3] & 7u) << 3) | ((uint32_t)p0[2] >> 5)) +
-                         ((((uint32_t)p1[1] & 7u) << 3) | ((uint32_t)p1[0] >> 5)) +
-                         ((((uint32_t)p1[3] & 7u) << 3) | ((uint32_t)p1[2] >> 5));
-            uint32_t b = ((uint32_t)p0[0] & 31u) + ((uint32_t)p0[2] & 31u) +
-                         ((uint32_t)p1[0] & 31u) + ((uint32_t)p1[2] & 31u);
-            uint16_t v = (uint16_t)(((r + 2u) >> 2) << 11) |
-                         (uint16_t)(((g + 2u) >> 2) << 5) |
-                         (uint16_t)((b + 2u) >> 2);
+            uint32_t r = 0, g = 0, b = 0;
+            const size_t sx = (size_t)x * scale * 2u;
+            for (uint32_t sy = 0; sy < scale; sy++) {
+                const uint8_t *p = rows[sy] + sx;
+                for (uint32_t k = 0; k < scale; k++, p += 2u) {
+                    /* 直接对 r5/g6/b5 分量求和再移位，避免逐像素还原成 888 的乘法。 */
+                    r += (uint32_t)p[1] >> 3;
+                    g += (((uint32_t)p[1] & 7u) << 3) | ((uint32_t)p[0] >> 5);
+                    b += (uint32_t)p[0] & 31u;
+                }
+            }
+            uint16_t v = (uint16_t)(((r + half) >> shift) << 11) |
+                         (uint16_t)(((g + half) >> shift) << 5) |
+                         (uint16_t)((b + half) >> shift);
             d[2 * x] = (uint8_t)(v & 0xFFu);
             d[2 * x + 1] = (uint8_t)(v >> 8);
         }
@@ -821,7 +854,7 @@ static void build_preview(const uint8_t *src, uint16_t sw, uint16_t sh, uint8_t 
     if (!box_valid || bw <= 0.0f || bh <= 0.0f) {
         return;
     }
-    const float k = 1.0f / (float)TRACK_PREVIEW_SCALE;
+    const float k = 1.0f / (float)scale;
     int x0 = (int)((cx - bw * 0.5f) * k);
     int y0 = (int)((cy - bh * 0.5f) * k);
     int x1 = x0 + (int)(bw * k);
@@ -887,8 +920,8 @@ static void publish_staged(size_t len, uint32_t now, bool save_snap)
  * 预览编码在这里（发布任务，Core1）而不是 track 任务（Core0）：槽在编码前
  * 就已经标 ready 并唤醒 track 任务，检测和编码真正并行，预览帧率不再被
  * track_process 的耗时拖住，检测也不会被编码拖住。
- * 预览写到独立的 1/2 分辨率缓冲（见 TRACK_PREVIEW_SCALE），只读原始槽，
- * 检测拿到的像素不会被画框改动。没有流客户端时连编码都不做。
+ * 预览写到独立的 1/scale 预览缓冲（scale 由帧宽推导，恒为 160×120），只读
+ * 原始槽，检测拿到的像素不会被画框改动。没有流客户端时连编码都不做。
  * /cam/snapshot 仍用同一帧的**无框、全分辨率**编码，不依赖 track 任务。 */
 static void track_frame(const camera_drv_frame_t *frame, uint32_t now)
 {
@@ -951,7 +984,12 @@ static void track_frame(const camera_drv_frame_t *frame, uint32_t now)
     if (len > s_raw_cap) {
         len = s_raw_cap;
     }
+    int64_t t_copy = esp_timer_get_time();
     copy_rgb565_le(s_raw_buf[idx], frame->data, len);
+    uint32_t copy_us = (uint32_t)(esp_timer_get_time() - t_copy);
+    lock();
+    s_track_copy_us = copy_us;
+    unlock();
 
     /* 先交帧再编码：track 任务拿到帧就开始检测，不必等这帧的预览编码。
      * 之后编码只读这个槽，不会与检测冲突。 */
@@ -962,6 +1000,8 @@ static void track_frame(const camera_drv_frame_t *frame, uint32_t now)
     raw_notify_waiter();
 
     if (snap_pending) {
+        /* 快照保持原始分辨率（VGA 即 640×480）无框编码；VGA 全尺寸软件编码
+         * 约为 QVGA 的 4 倍，会阻塞发布任务，属已知取舍。 */
         size_t jpg_len = encode_frame(s_raw_buf[idx], frame->width, frame->height,
                                       soft_jpg_quality(user_q));
         lock();
@@ -973,21 +1013,27 @@ static void track_frame(const camera_drv_frame_t *frame, uint32_t now)
             ESP_LOGW(TAG, "snapshot fmt2jpg failed");
         }
     } else if (stream_active && encode_due && s_prev_buf != NULL) {
-        /* 预览走 1/2 分辨率：编码耗时与像素数成正比，全尺寸在真机上要
-         * ~115ms，半尺寸约 1/4；画框也画在缩放后的缓冲上。 */
-        build_preview(s_raw_buf[idx], frame->width, frame->height, s_prev_buf,
-                      box_valid, bcx, bcy, bw, bh);
-        int64_t t_enc = esp_timer_get_time();
-        size_t jpg_len = encode_frame(s_prev_buf,
-                                      (uint16_t)(frame->width / TRACK_PREVIEW_SCALE),
-                                      (uint16_t)(frame->height / TRACK_PREVIEW_SCALE),
-                                      preview_jpg_quality(user_q));
-        uint32_t enc_us = (uint32_t)(esp_timer_get_time() - t_enc);
-        lock();
-        s_track_enc_us = enc_us;
-        unlock();
-        if (jpg_len != 0) {
-            publish_staged(jpg_len, now, false);
+        /* 预览恒 160×120：缩放倍数按帧宽推导（VGA 4×4、QVGA 回退 2×2），
+         * 编码成本与帧尺寸无关；画框也画在缩放后的缓冲上。 */
+        uint32_t scale = preview_scale_for(frame->width);
+        uint16_t pw = (uint16_t)(frame->width / scale);
+        uint16_t ph = (uint16_t)(frame->height / scale);
+        if ((size_t)pw * (size_t)ph * 2u <= s_prev_cap) {
+            int64_t t_scale = esp_timer_get_time();
+            build_preview(s_raw_buf[idx], frame->width, frame->height, s_prev_buf,
+                          scale, box_valid, bcx, bcy, bw, bh);
+            uint32_t scale_us = (uint32_t)(esp_timer_get_time() - t_scale);
+            int64_t t_enc = esp_timer_get_time();
+            size_t jpg_len = encode_frame(s_prev_buf, pw, ph,
+                                          preview_jpg_quality(user_q));
+            uint32_t enc_us = (uint32_t)(esp_timer_get_time() - t_enc);
+            lock();
+            s_track_scale_us = scale_us;
+            s_track_enc_us = enc_us;
+            unlock();
+            if (jpg_len != 0) {
+                publish_staged(jpg_len, now, false);
+            }
         }
     }
 }
@@ -1232,11 +1278,12 @@ static void cam_task(void *arg)
                 }
             }
 
-            /* 追踪档固定 QVGA：框尺寸门限（16..160px）与 24×24 模板都按 QVGA
-             * 标定，更高分辨率下同一物体的框会翻倍、落在门限之外，单帧耗时与
-             * ctx 内存也同比例放大。配置里的 cam_res 不改，退出追踪后自动回到
-             * 用户设的分辨率；追踪期间用户在设置里改分辨率，等追踪结束才生效。 */
-            uint32_t want_res = s_track_requested ? CFG_CAM_RES_QVGA : cfg_res;
+            /* 追踪档固定 TRACK_CAM_RES（默认 VGA 640×480，改回 CFG_CAM_RES_QVGA
+             * 即回退 QVGA 追踪档）：框门限、模板、预览缩放与 tracker 的搜索
+             * 降采样 ds 全部随帧尺寸自适应（见 track_detect / track_ctl）。
+             * 配置里的 cam_res 不改，退出追踪后自动回到用户设的分辨率；追踪
+             * 期间用户在设置里改分辨率，等追踪结束才生效。 */
+            uint32_t want_res = s_track_requested ? TRACK_CAM_RES : cfg_res;
             if (want_res != s_applied_res || cfg_quality != s_applied_quality) {
                 s_applied_res = want_res;
                 s_applied_quality = cfg_quality;
@@ -2105,6 +2152,28 @@ uint32_t bench_cam_track_encode_us(void)
     }
     lock();
     uint32_t us = s_track_enc_us;
+    unlock();
+    return us;
+}
+
+uint32_t bench_cam_track_copy_us(void)
+{
+    if (s_lock == NULL) {
+        return 0;
+    }
+    lock();
+    uint32_t us = s_track_copy_us;
+    unlock();
+    return us;
+}
+
+uint32_t bench_cam_track_scale_us(void)
+{
+    if (s_lock == NULL) {
+        return 0;
+    }
+    lock();
+    uint32_t us = s_track_scale_us;
     unlock();
     return us;
 }
