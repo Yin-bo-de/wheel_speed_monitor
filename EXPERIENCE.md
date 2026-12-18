@@ -51,3 +51,9 @@
 - 结论：去掉末尾精确 3×3 收口或把 `search_scale` 两轮并一轮，宽范围合成 probe（2245 位置）出现框尺寸差最多 6px、中心差 >1px、34px 目标漏锁；`search_scale_pos` 粗到细（2×step 粗网格 + 3×3 细层等 5 种变体，334 位置/2076 帧）因 ZNCC 峰宽约 2px 且有近并列局部极值，36–151/334 位置超 1px/2px 容差（部分变体漏锁）。
 - 做法：三项精简全部放弃，`refine_local` 保持原实现；改 refine 搜索路径的验收判据用宽位置 probe：状态一致 + 中心 ≤1px + 框尺寸 ≤2px。
 - 验证：test_refine_accuracy_against_baseline（对旧基线 0.01px）、`prof_zncc_calls` 诊断计数。参考：components/tracker/track_detect.c refine_local 注释；progress/Tracker_progress.md 第 14 节。
+
+### EXP-20261218-01 ROI 12KiB 缓存在真机可用：跟踪时 int_free≈29–31KB、int_largest≈15–17KB，refine ≈21ms
+- 数据（v1.11.6 真机，TRACK 稳态，目标框约 16x28）：启动 `track roi cache 12288 B ok int_free=119515 int_largest=47104`，ctx 83812 B INTERNAL；`loop=7.9fps proc avg≈45ms enc≈26ms integ≈14ms coarse≈5.3ms verify≈4.2ms refine≈21ms roi_n=141.0 drops=0`；`int_free≈29–31KB int_largest≈15–17KB psram_free≈7.04MB`。
+- 对比 v1.10.1 基线：refine ~28→21ms、coarse TRACK 8–10→5.3ms；integ 反而 11.7→14ms（原因未复核）。roi_n=141 表示一次细化的 fast ZNCC 全部命中缓存。
+- 约束：WS 断连重连瞬间 int_free 可掉到 19.3KB / int_largest 4.6KB（随后恢复，无分配失败/重启）；内部 SRAM 余量偏紧，再加内部工作区前先看这段峰谷。
+- 参考：progress/Tracker_progress.md 第 14 节；main/bench_track.c TRACK_ROI_CACHE_BYTES。

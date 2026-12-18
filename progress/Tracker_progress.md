@@ -156,7 +156,14 @@ v1.10.1 真机日志：M1a 生效（prealloc ok，int_free 131823 / int_largest 
 - **M5-c 精简回退（v1.11.6）**：试过「去 refine_local 末尾精确 3×3 收口」「search_scale 两轮合一轮」，宽范围 probe（2245 位置）显示单轮 scale 框尺寸最多差 6px、去精确收口使 34px 漏锁/边缘位移，按「不接受精度回退」两项均回退；保留 `track_result_t.prof_zncc_calls` 诊断计数与 `test_refine_accuracy_against_baseline`（覆盖 probe 暴露过差异的位置，对旧基线 0.01px 容差）。
 - **M5-d 放弃**：`search_scale_pos` 粗到细（2×step 粗网格 + 细层 3×3 等 5 种变体，334 位置/2076 帧 probe）因 ZNCC 峰宽约 2px 且多近并列极值，36–151/334 位置中心 >1px 或尺寸 >2px（部分变体漏锁），全部不达标，保留全网格实现（refine_local 注释记结论）。
 
-宿主测试 ctest 17/17（track_detect 28 用例、track_ref 9 用例），固件编译通过（v1.11.6）。**真机待验证**（板子没接，未烧录）：启动 `track roi cache 12288 B ok` 与内存余量（预估 int_free ~41→~29KB、int_largest ~19→~7KB，过紧改 8 KiB）；`roi_n` 覆盖；`refine`/`integ`/`coarse` 均值相对 v1.11.1 变化；hist 修复后 hist 值与锁定行为、M2 门限余量；无分配失败/重启。
+宿主测试 ctest 17/17（track_detect 28 用例、track_ref 9 用例），固件编译通过（v1.11.6）。
+
+**真机验证（v1.11.6，2026-12-18 用户反馈跟踪速度、准确率、流畅度均正常）**：
+
+- 启动：`track ctx prealloc 320x240 (83812 B) ok int_free=131807 int_largest=59392`、`track roi cache 12288 B ok int_free=119515 int_largest=47104`；出帧 `track ctx 320x240 (83812 B INTERNAL)`。
+- TRACK 稳态（目标框约 16x28，refine_n=1.0）：`loop=7.9fps proc avg≈45ms enc≈26ms integ≈14.1ms coarse≈5.3ms verify≈4.2ms refine≈21ms roi_n=141.0 drops=0`；`int_free≈29–31KB int_largest≈15–17KB psram_free≈7.04MB`。对比 v1.10.1 基线：refine ~28→21ms、coarse TRACK 8–10→5.3ms；integ 11.7→14ms 略升（原因未复核）。
+- `roi_n=141.0` 与预期一致（一次细化 141 次 fast ZNCC 全部命中）；hist 修复后命中时 hist 常见 0.5–0.77。
+- 观察：WS 断连重连瞬间 `int_free` 掉到 19.3KB / `int_largest` 4.6KB（随后恢复到 24–30KB），同一窗口有一帧 `proc max=214.8ms`，无分配失败/重启/drops；目标框常为 16x28（贴近 min_box_px 下限），TRACK↔LOST 单帧抖动较频繁。
 
 ---
 
