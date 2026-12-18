@@ -28,11 +28,13 @@ extern "C" {
 #endif
 
 /* 追踪档强制采集分辨率（bench_cam 与 bench_track 共用同源常量）。
- * 默认 VGA 640×480 RGB565：搜索仍按 1/4 分辨率 160×120 做（tracker ds=4），
- * 预览缩到 160×120（4×4 盒式平均），编码成本与 QVGA 持平。
- * 改回 CFG_CAM_RES_QVGA 即一键回退 QVGA 追踪档：tracker 自动回到 ds=2、
- * 预览回到 2×2、原始槽/编码缓冲随分辨率自动缩回，无需改 tracker/NVS。 */
-#define TRACK_CAM_RES CFG_CAM_RES_VGA
+ * 2026-12-18 实验结论：VGA 640×480 RGB565 上游 PLL 只有约 4.9fps，比 QVGA
+ * 320×240 的 7.9fps 慢约 40%、主观更卡；给 VGA RGB565 套 QVGA 同款 raw PLL
+ * （VCO160/SYSCLK16/PCLK8）真机一帧不出（无 FB-OVF，grab 3 次失败进 fail）。
+ * 因此暂固定回 QVGA 追踪档：tracker 自动 ds=2、预览 2×2、原始槽/编码缓冲
+ * 自动缩回，无需改 tracker/NVS。后续为 VGA 找到能出帧的提帧方案时，把宏
+ * 改回 CFG_CAM_RES_VGA 即切回 VGA。 */
+#define TRACK_CAM_RES CFG_CAM_RES_QVGA
 
 typedef enum {
     BENCH_CAM_STREAM_OK = 0,

@@ -30,9 +30,10 @@
 - 参考：main/bench_track.c；progress/2026-12-17-物体跟随交接文档.md。
 
 ### EXP-20261217-07 OV5640 RGB565 档不能复用 JPEG 档的 PLL 修复参数
-- 结论：RGB565 追踪档启用 JPEG 档验证过的 PLL 修复（VCO 606 / SYSCLK 30 / PCLK 10.11）会一帧不出，且 cam_hal 无 FB-OVF/FB-SIZE/EV-*-OVF 报错（传感器没往 DMA 送数）；保持上游 PLL（VCO 160 / SYSCLK 16 / PCLK 8）正常出帧，实测 8fps。具体原因未查。
+- 结论：RGB565（QVGA）追踪档启用 JPEG 档验证过的 PLL 修复（VCO 606 / SYSCLK 30 / PCLK 10.11）会一帧不出，且 cam_hal 无 FB-OVF/FB-SIZE/EV-*-OVF 报错（传感器没往 DMA 送数）；保持上游 PLL（QVGA raw 是 VCO 160 / SYSCLK 16 / PCLK 8）正常出帧，实测 8fps。具体原因未查。
 - 约束：CAM_OV5640_RAW_SKIP_PLL_FIX 固定跳过；RGB565 提帧率必须另找参数上板实测。PCLK 保持 ~10–11MHz（20MHz 会因 Core1 抢占丢字节/花屏/NO-EOI），VTS 不能缩（984→492 会 FB-OVF 后连续取帧超时）。
 - 参考：components/camera_drv/camera_drv.c 头部注释；progress/Tracker_progress.md 第 10 节。
+- 2026-12-18 补充：上面的「VCO 160 / SYSCLK 16 / 8fps」只适用 QVGA RGB565。上游 raw 档按分辨率选 PLL：VGA 640×480 走 10/1/2（VCO 100 / SYSCLK 10 / PCLK 10，实测 4.9fps）；把 QVGA 的 8/1/1 套给 VGA 也一帧不出（见 EXP-20261218-03）。
 
 ### EXP-20261217-08 M2 综合评分上线后 track_ctl 的旧 min_score 门把云台卡住
 - 场景：v1.11.0 M2 综合评分后走物体跟随云台闭环。
@@ -57,3 +58,19 @@
 - 对比 v1.10.1 基线：refine ~28→21ms、coarse TRACK 8–10→5.3ms；integ 反而 11.7→14ms（原因未复核）。roi_n=141 表示一次细化的 fast ZNCC 全部命中缓存。
 - 约束：WS 断连重连瞬间 int_free 可掉到 19.3KB / int_largest 4.6KB（随后恢复，无分配失败/重启）；内部 SRAM 余量偏紧，再加内部工作区前先看这段峰谷。
 - 参考：progress/Tracker_progress.md 第 14 节；main/bench_track.c TRACK_ROI_CACHE_BYTES。
+
+### EXP-20261218-02 VGA RGB565 上游 PLL 只有 4.9fps，「VGA 约 8fps」沿用了 QVGA 的数据
+- 模块/场景：OV5640 + esp32-camera，追踪档从 QVGA 升到 VGA 640×480 RGB565（v1.11.9–1.12.3）。
+- 现象：VGA 追踪 `base calibrated: 5 fps`、`grab fps=4.5–4.6 target=5 pacing=sensor`、`track 5s: loop=3.4–4.8fps`、推流 `send=4.7fps`，比 QVGA v1.11.6 的 7.9fps 慢约 40%（用户反馈更卡）；v1.12.2 把 Core1 copy/scale 从 103/57ms 降到 30.6–42.7/26.1–36.7ms 后帧率仍上不去（enc 26.2–29.1ms，合计 85–108ms）。
+- 根因：`esp32-camera/sensors/ov5640.c` 非 JPEG 的 `set_framesize` 按分辨率选 PLL：VGA（framesize > HVGA）是 `10/1/2` → VCO 100MHz、日志 `Calculated SYSCLK 10MHz` → 10e6/(2060×984)=4.93fps；QVGA 是 `8/1/1` → VCO 160MHz、SYSCLK 16MHz → 7.89fps。`CAM_OV5640_RAW_SKIP_PLL_FIX=1` 保留上游 PLL，旧文档的 VCO160/8fps 是 QVGA 数据。raw 档实测时钟是 SYSCLK=VCO/sys_div/10（JPEG 档是 /20）。
+- 做法：VGA RGB565 帧率预算按 4.9fps 算；核对 PLL 直接看 RGB565 init 的 `Calculated ... SYSCLK`。v1.12.4 回退 QVGA 后 `loop=6.7–7.3fps`、`grab 6.4–7.5`、`copy/scale≈7.7/7.4ms`，流畅度恢复（用户确认）。
+- 验证：logs/log_20261218_23.log L88-96（SYSCLK 10MHz / base 5fps / grab 4.5–4.6）、L93/111/133（loop 4.7–4.8）；logs/log_20261218_23 2.log boot #98。
+- 参考：main/bench_cam.h、components/camera_drv/camera_drv.c；progress/Tracker_progress.md 第 16 节。
+
+### EXP-20261218-03 VGA RGB565 套 QVGA 的 8/1/1 PLL（SYSCLK 16MHz）一帧不出
+- 模块/场景：camera_drv 给 VGA RGB565 显式套 QVGA raw 上游 PLL（multiplier 8/sys_div 1/pre_div 1、pclk_root_div 1/pclk_div 4 → VCO 160MHz、SYSCLK 16MHz、PCLK 8MHz），想从 4.9fps 提到 7.9fps（v1.12.5 实验）。
+- 现象：`OV5640 PLL: VCO 160 MHz, SYSCLK 16 MHz, PCLK 8.00 MHz`、`banding recalibrated ... theory=8fps`、`camera on: vga, RGB565 track` 都正常，随后无任何帧：`camstream: stream end: frames=0 bytes=0`、`frame grab failed 3 times, camera state=fail`，重试仍失败；全程无 FB-OVF/EV-*-OVF，画面卡死黑屏。
+- 根因：与 EXP-20261217-07 同类（传感器不出数，不是 DMA 溢出）；同一组 PLL 在 QVGA RGB565 正常（7.9fps）、VGA RGB565 上游 10MHz 正常（4.9fps），说明 VGA RGB565 吃不了 SYSCLK 16MHz（深层原因未查）。
+- 结论/做法：不要把 QVGA raw 的 8/1/1（也不要 JPEG 的 30MHz 组）直接套给 VGA RGB565。v1.12.6 已回退 `TRACK_CAM_RES=CFG_CAM_RES_QVGA`、camera_drv 恢复原样；后续 VGA 提帧要另找能出帧的组合（更低目标或单独参数试探）或另走方案。
+- 验证：logs/log_20261218_23 3.log boot #99 L662-670（PLL 日志 → frames=0 → grab failed 3 次 → state=fail）。
+- 参考：main/bench_cam.h 注释；progress/Tracker_progress.md 第 16 节；docs/2026-12-18-VGA追踪档卡顿诊断与提帧实验方案.md。

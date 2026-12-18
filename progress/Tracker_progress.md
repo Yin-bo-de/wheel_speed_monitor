@@ -184,6 +184,14 @@ v1.10.1 真机日志：M1a 生效（prealloc ok，int_free 131823 / int_largest 
 5. 控制：VGA 下同一偏移云台角度与 QVGA 一致，默认死区 6（VGA 等效 12px）内云台不动，方向不变。
 6. 回归与回退：停止跟随还原 `cfg_res`、切 JPEG 档预览正常、OTA/WS 重连/`stream_div` 回归；`TRACK_CAM_RES` 改回 QVGA 重烧回到 v1.11.6 基线。
 
+### 16. VGA 卡顿排查、QVGA 回退与 VGA raw PLL 实验（v1.12.1–1.12.6，2026-12-18）
+
+- **v1.12.1 VGA 基线真机**（`logs/log_20261218_23.log`）：`camera on: vga, RGB565 track`，上游 PLL 日志 `multiplier: 10, sys_div: 1, pre_div: 2`、`Calculated ... SYSCLK: 10000000 Hz` → 10e6/(2060×984)=4.93fps；实测 `base calibrated: 5 fps`、`grab fps=4.5–4.6 target=5`、`track 5s: loop=3.4–4.8fps`、`camstream send=4.7fps`，较 QVGA v1.11.6 的 7.9fps 慢约 40%，用户反馈更卡。根因：上游非 JPEG 分支 `framesize > HVGA` 选 `10/1/2`（VCO 100MHz、SYSCLK 10MHz），QVGA 分支才是 `8/1/1`（VCO 160MHz、SYSCLK 16MHz → 7.9fps）；交接/方案里的“VGA 约 8fps”沿用了 QVGA 数据。见 EXPERIENCE.md EXP-20261218-02。
+- **v1.12.2 阶段一**（`b87c653`）真机效果：`copy` 103→30.6–42.7ms、`scale` 57→26.1–36.7ms、`enc` 21→26.2–29.1ms（合计约 85–108ms），Core1 的 181ms 瓶颈消失，但传感器 4.93fps 上限不变，`loop` 仍 4.7–4.8fps；三项均未达方案判据（≤25/≤15/≈21ms），当前 200ms 帧间隔不吃紧，若提到 8fps（125ms）余量只剩 17–40ms。
+- **v1.12.4 方案 A：临时回退 QVGA 做 A/B 基线**（`logs/log_20261218_23 2.log` boot #98）：`TRACK_CAM_RES=CFG_CAM_RES_QVGA`，`ov5640: Set PLL: multiplier: 8, sys_div: 1, pre_div: 1`、`Calculated ... SYSCLK: 16000000 Hz`；`camera on: qvga, RGB565 track`、`track ctx 320x240`、`grab fps=6.4–7.5 target=8`、`track 5s: loop=6.7–7.3fps`（首窗口 5.5 含启动）、`camstream send=6.9–7.4fps`、`copy=7.5–7.7ms scale=7.3–7.6ms enc=25.5–30.3ms`、`drops=0`；用户确认帧率与流畅度恢复（`base calibrated` 行在日志中偶发丢行，`target=8` 表明校准到 8fps）。
+- **v1.12.5 方案 B：VGA raw PLL 实验（失败并回退）**（`logs/log_20261218_23 3.log` boot #99）：给 VGA RGB565 显式套 QVGA 同款 `8/1/1`（VCO 160MHz、SYSCLK 16MHz、PCLK 8MHz），日志 `OV5640 PLL: VCO 160 MHz, SYSCLK 16 MHz, PCLK 8.00 MHz`、`banding recalibrated: hts=2060 vts=984 step50=77 max50=12 theory=8fps`、`camera on: vga, RGB565 track`，但随后 `camstream: stream end: frames=0 bytes=0`、`frame grab failed 3 times, camera state=fail`（重试仍失败），全程无 FB-OVF/EV-*-OVF，画面卡死黑屏。同参数 QVGA RGB565 正常、VGA RGB565 上游 10MHz 正常 → VGA RGB565 不能跑 SYSCLK 16MHz（机理未深挖，见 EXP-20261218-03）。
+- **v1.12.6 当前状态**：`TRACK_CAM_RES` 固定回 `CFG_CAM_RES_QVGA`（`main/bench_cam.h`），`camera_drv.c` 恢复到 v1.12.3 原样（撤销 B 的全部改动），`PROJECT_VER=1.12.6`，编译零告警（用户自行烧录验证中）；后续 VGA 优化需另找能出帧的提帧方案，或先做 QVGA 侧优化。
+
 ---
 
 ## 三、验证状态
