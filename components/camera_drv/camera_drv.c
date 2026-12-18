@@ -4,6 +4,7 @@
 
 #include "camera_drv.h"
 #include "esp_camera.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_rom_sys.h"
 #include "sensor.h"
@@ -281,7 +282,15 @@ esp_err_t camera_drv_init(const camera_drv_cfg_t *cfg)
     if (e != ESP_OK) {
         /* 初始化可能已经打开过 XCLK，失败返回前也要收尾。 */
         camera_xclk_disable();
-        ESP_LOGE(TAG, "esp_camera_init failed: %d（检查 PSRAM 与排线）", e);
+        /* 失败多半是 DMA 连续块/内部堆不够，把余量一起打出来方便定位。 */
+        ESP_LOGE(TAG,
+                 "esp_camera_init failed: %d（检查 PSRAM 与排线）"
+                 " internal free=%u largest=%u, dma free=%u largest=%u",
+                 e,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
         return e;
     }
 

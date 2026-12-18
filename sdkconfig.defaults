@@ -52,6 +52,13 @@ CONFIG_SPIRAM_USE_MALLOC=y
 # 挪到 Core1，和 httpd/流任务同核，Core0 的 50ms 控制节拍不受影响。
 CONFIG_CAMERA_CORE1=y
 
+# DMA 缓冲上限默认 32768，esp32-camera（ll_cam.c）按它给 VGA 640x480 RGB565
+# 算出 30720B 连续 DMA 块；真机内部 DMA 堆最大连续块只有 21504B，分配失败
+# 导致相机起不来。降到 16384 后 VGA 算出 dma_half_buffer_max=8192，
+# 对齐到 6 行（3840B 的整数倍）=7680B，总缓冲 15360B，能装进余量。
+# JPEG 档不读这个上限（固定 16x1024 分片），不受影响。
+CONFIG_CAMERA_DMA_BUFFER_SIZE_MAX=16384
+
 # 注：CONFIG_CAMERA_PSRAM_DMA 实测不能用（见 camera_drv.c 的 PLL 注释）：
 # DMA 直写 PSRAM 帧缓冲后取帧要走 cache 同步，PCLK 20MHz 时几乎每帧
 # NO-EOI、grab 掉到 1fps，比乒乓拷贝模式差得多。保持关闭。
