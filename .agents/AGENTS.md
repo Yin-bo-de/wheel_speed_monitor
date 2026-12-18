@@ -232,3 +232,4 @@ main（编排/任务/WiFi/httpd）
   `~/.claude/esp32-dev-standards.md`），让子代理自己 Read。
 - 子代理报告按其定义中的格式限长，主代理不把原文转抄进主对话。
 - 个别任务超出默认模型能力时，用 Agent tool 的 model 参数临时升档（frontmatter 默认档不变）。
+- 及时关闭子代理，避免占用资源。
