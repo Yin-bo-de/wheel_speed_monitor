@@ -318,8 +318,9 @@
     <img id="trk-ref" class="trk-ref" alt="设备上的参考图" hidden>
     <p class="hint">选框内拖动是移动，框外拖动是重画一个。裁剪后缩到长边 ≤96、短边 ≥16（保持比例），
       转成 RGB565 小端原始像素上传；distinct 越低说明目标纹理越少，跟踪越容易丢，
-      挑纹理明显的物体（花纹、标志、边缘）效果最好。目标在画面里尽量占 40–60 像素以上，
-      参考图按目标实际大小裁紧；从设备画面取参考图比手机照片稳（同一传感器、同一白平衡）。</p>
+      挑纹理明显的物体（花纹、标志、边缘）效果最好。VGA 下目标在画面里尽量占 80–120 像素以上
+      （相当于 QVGA 的 40–60px），越大越准；参考图按目标实际大小裁紧（裁剪后自动缩到长边 ≤96）；
+      从设备画面取参考图比手机照片稳（同一传感器、同一白平衡）。</p>
   </div>
 </section>
 
@@ -529,7 +530,8 @@
     <p class="hint">帧率上限同时约束传感器采集和发送；网络变差时服务端会自动再降采集帧率，
       恢复后逐步升回上限。按需模式下打开图传页预览才启动相机；离开图传页后流和采集保持
       30 秒，超时才停。改分辨率/画质时如果正在预览，相机会重启约 1–2 秒。常开是调试入口，
-      发热和功耗更高。SVGA 只建议观察用。</p>
+      发热和功耗更高。SVGA 只建议观察用。物体跟随（追踪档）期间无论这里选什么，设备固定以
+      VGA 640×480 RGB565 采集；停止跟随后恢复这里的分辨率。</p>
   </div>
 
   <div class="card" style="margin-top:12px" data-echo-group="track">
@@ -548,7 +550,7 @@
       <div><label>Kp (0–10)</label><input id="track-kp" type="number" min="0" max="10" step="0.1" value="2"></div>
       <div><label>Kd (0–2)</label><input id="track-kd" type="number" min="0" max="2" step="0.01" value="0.1"></div>
       <div><label>最大角速度(°/s，5–180)</label><input id="track-max-rate" type="number" min="5" max="180" step="1" value="60"></div>
-      <div><label>死区(px，0–40)</label><input id="track-deadband" type="number" min="0" max="40" step="1" value="6"></div>
+      <div><label>死区(px，0–40，320 宽画面基准；VGA 等效 ×2)</label><input id="track-deadband" type="number" min="0" max="40" step="1" value="6"></div>
       <div><label>score 门槛(0.1–0.9)</label><input id="track-score-thr" type="number" min="0.1" max="0.9" step="0.01" value="0.35"></div>
       <div><label>NCC 门槛(0.1–0.95)</label><input id="track-ncc-thr" type="number" min="0.1" max="0.95" step="0.01" value="0.55"></div>
       <div><label>直方图门槛(0.05–0.95)</label><input id="track-hist-thr" type="number" min="0.05" max="0.95" step="0.01" value="0.4"></div>
@@ -1324,8 +1326,8 @@ function camStatusText(cam) {
 function camEcho(cam) {
   if (!dirty.cam) {
     if (document.activeElement !== $("cam-policy")) $("cam-policy").value = cam.policy || "on_demand";
-    /* 表单回显用户配置的分辨率：物体跟随期间设备会把生效分辨率盖成 QVGA，
-     * 拿生效值回显会让用户以为自己的设置被改了。 */
+    /* 表单回显用户配置的分辨率：物体跟随期间设备会把生效分辨率盖成追踪档分辨率
+     * （VGA 640×480），拿生效值回显会让用户以为自己的设置被改了。 */
     if (document.activeElement !== $("cam-res")) $("cam-res").value = cam.res_cfg || cam.res || "qvga";
     echoNum($("cam-quality"), cam.quality ?? 12);
     /* 输入框回显用户配置值；fps_cap 是夹到传感器实测上限后的值，

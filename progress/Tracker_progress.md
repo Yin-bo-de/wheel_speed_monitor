@@ -165,6 +165,25 @@ v1.10.1 真机日志：M1a 生效（prealloc ok，int_free 131823 / int_largest 
 - `roi_n=141.0` 与预期一致（一次细化 141 次 fast ZNCC 全部命中）；hist 修复后命中时 hist 常见 0.5–0.77。
 - 观察：WS 断连重连瞬间 `int_free` 掉到 19.3KB / `int_largest` 4.6KB（随后恢复到 24–30KB），同一窗口有一帧 `proc max=214.8ms`，无分配失败/重启/drops；目标框常为 16x28（贴近 min_box_px 下限），TRACK↔LOST 单帧抖动较频繁。
 
+### 15. 追踪档 VGA（S1，v1.11.8–1.12.0，待真机验证）
+
+按 `docs/2026-12-18-日志下载修复与追踪档VGA实施计划.md` 实施 S1：追踪档从 QVGA 320×240 升到 VGA 640×480 RGB565，搜索仍在 1/4 分辨率 160×120，细化/验证在 VGA 原分辨率像素上做。
+
+- **B0（v1.11.8，提交 `a6328df`）**：`track_detect` 新增 `track_search_ds()`（320×240→2、640×480→4），9 处写死 `/2` 参数化为 `ctx->ds`，搜索分辨率恒 160×120、ctx 大小不变；`min_box_px/max_box_px`、`deadband_px`、运动门限与 `search_local` 最小基准统一按「320 宽基准像素」在组件内 ×`frame_w/320`（QVGA 1:1、VGA ×2），NVS/默认值/接口不变；`track_ctl` 针孔公式 VGA 角度等价复核通过。新增 `tests/native/test_track_detect_vga.c` 8 个 VGA 用例（ds/ctx 尺寸、VGA 锁定、运动、非方形尺度稳定、QVGA/VGA 相对等价、单帧预算、ROI 12KiB 大框回退、框单位）与 `test_track_ctl` 2 用例（deadband 6 等效 12px、同归一化偏移 VGA/QVGA 同角度）；QVGA 既有基线测试逐帧 0 差异。
+- **B1（v1.11.9，提交 `7370894`）**：`bench_cam.h` 定义 `TRACK_CAM_RES = CFG_CAM_RES_VGA`（改回 `CFG_CAM_RES_QVGA` 即一键回退），追踪档强制 VGA；预览缩放按帧宽推导（VGA 4×4、QVGA 2×2 盒式平均，恒 160×120），`build_preview` 泛化且 scale=2 与原实现逐位一致；原始槽/发布/快照/编码缓冲按 VGA 614,400B 分配，快照保持 VGA 全分辨率无框编码；新增 copy/scale 诊断计时，`bench_track` 加第三行日志 `track 5s cam: copy= scale= psram_largest=`、`TRACK_CTX_PREALLOC 640x480`（ds=4 下 ctx 83844B 与 QVGA 同大小）。
+- **B2（v1.12.0）**：前端提示/死区标签与注释、`telemetry.h`/`test_telemetry.c` 注释同步 VGA；`docs/CAMERA_DESIGN.md` 4.5.2、`docs/LOGGING_DESIGN.md` 更新；本文件与交接文档；`PROJECT_VER` 1.11.9→1.12.0。（A 部分日志下载修复见 v1.11.7，提交 `9cd5346`。）
+
+宿主测试 `ctest` 18/18 通过（新增 `track_detect_vga`，共 18 个测试程序），固件 `idf.py build` 零告警。关键数字：原始槽 2×614,400B；VGA 追踪档 + 推流 PSRAM 小计约 4.72 MiB（QVGA 1.21 MiB，增量 3.52 MiB，按 `psram_free≈7.04MB` 余量约 3.5 MB）；tracker ctx 83844B（内部 SRAM，预分配 640x480）；ROI 缓存保持 12KiB，80–120px 大框自动回退原帧路径（结果不变，仅失去加速）。
+
+**待真机验证清单**（计划 3.7 精简版）：
+
+1. 启动/内存：`track ctx prealloc 640x480 (83844 B) ok`、`track roi cache 12288 B ok`、`camera on: vga, RGB565 track`、`raw slots ready: 640x480, 614400 B each`；`int_free/int_largest` 不低于 QVGA 基线，`psram_free` 预期 ≈3.5MB（≥2.5MB 通过），记录 `psram_largest`；30 分钟追踪+预览无分配失败/重启。
+2. 帧率与耗时：`loop≈7.9fps`、`drops=0`；`proc avg ≤~55ms`（80–120px 目标）、`enc≈26ms`、`integ≈14ms`、`coarse≈5–6ms`、`verify≈4–6ms`、`refine` 实测（ROI miss 预期 25–30ms）；`copy/scale`（Core1）实测且 copy+scale+enc <125ms 有余量；`roi_n` 与框尺寸对照（大框≈0）。
+3. 快照：`/cam/snapshot` 返回 640×480 JPEG（无框、颜色/方向正常），测全分辨率编码耗时（预期 0.4–0.5s）；页面「从设备画面取参考图」裁剪上传正常、方向正确、`distinct` 接受。
+4. 准确率对比（同一目标/场景，QVGA 40–60px vs VGA 80–120px）：静止 30s、移动 30s 记录锁定耗时/保持率/状态切换、中心误差 mean/p95、框尺寸漂移、score/ncc/hist 余量；VGA 至少不劣于 QVGA 且余量有可量化改善。
+5. 控制：VGA 下同一偏移云台角度与 QVGA 一致，默认死区 6（VGA 等效 12px）内云台不动，方向不变。
+6. 回归与回退：停止跟随还原 `cfg_res`、切 JPEG 档预览正常、OTA/WS 重连/`stream_div` 回归；`TRACK_CAM_RES` 改回 QVGA 重烧回到 v1.11.6 基线。
+
 ---
 
 ## 三、验证状态

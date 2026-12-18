@@ -185,7 +185,7 @@ static void test_render_sys_cam_and_heap_int(void)
         .clients = 1,
         .stop_in_s = 18,
         .res = "qvga",
-        .res_cfg = "vga", /* 追踪档把生效分辨率盖成 QVGA，配置值原样报出 */
+        .res_cfg = "vga", /* 追踪档把生效分辨率盖成追踪档分辨率（VGA 640×480），配置值原样报出 */
         .quality = 12,
         .quality_eff = 16,
         .fps_cap = 15,
