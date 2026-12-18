@@ -467,6 +467,10 @@ static void flush_once(void)
             s_cur_size += line_bytes;
         }
         fflush(s_cur);
+        /* LittleFS 的文件长度只在 fsync/close 时提交到目录项：只 fflush 时
+         * 正在写的文件对其它句柄（HTTP 预览/下载）仍显示旧长度（新文件为 0），
+         * 读到空内容。这里每批刷盘后显式 fsync 一次提交元数据 */
+        (void)fsync(fileno(s_cur));
     }
 }
 
