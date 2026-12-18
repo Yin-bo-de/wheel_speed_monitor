@@ -1027,6 +1027,32 @@ static esp_err_t handle_logs_file(httpd_req_t *req)
              LOG_NAME_MAX - 1, f);
     httpd_resp_set_hdr(req, "Content-Disposition", disp);
 
+    /* 整包一次下发：httpd 会自动带 Content-Length，不再走 chunked。
+     * chunked + attachment 且无长度的响应会让手机下载管理器一直卡在“下载中”
+     * （见 docs/2026-12-18-日志下载修复与追踪档VGA实施计划.md 2.1）。
+     * 单文件 ≤128KiB，额外瞬时占用一份 PSRAM 可忽略。 */
+    if (fseek(fp, 0, SEEK_END) == 0) {
+        long sz = ftell(fp);
+        fseek(fp, 0, SEEK_SET);
+        if (sz > 0 && (size_t)sz <= LOG_FILE_MAX_BYTES + 4u * 1024u) {
+            char *whole = heap_caps_malloc((size_t)sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (whole != NULL) {
+                /* 以实际读到的字节数为准：当前文件可能正被刷盘任务追加 */
+                size_t n = fread(whole, 1, (size_t)sz, fp);
+                if (n > 0 && ferror(fp) == 0) {
+                    fclose(fp);
+                    esp_err_t send_err = httpd_resp_send(req, whole, (ssize_t)n);
+                    heap_caps_free(whole);
+                    return send_err;
+                }
+                /* 读失败：回退原来的 chunked 循环 */
+                heap_caps_free(whole);
+                clearerr(fp);
+                fseek(fp, 0, SEEK_SET);
+            }
+        }
+    }
+
     char buf[2048];
     esp_err_t e = ESP_OK;
     size_t r;

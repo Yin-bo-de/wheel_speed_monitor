@@ -604,6 +604,7 @@
       <select id="log-file-sel"></select>
       <button id="log-reload">刷新列表</button>
       <button id="log-download">下载本文件</button>
+      <span class="note" id="log-dl-msg"></span>
     </div>
     <div class="log-tools">
       <input type="text" id="log-search" placeholder="关键词搜索（回车执行）">
@@ -2558,6 +2559,7 @@ let logLiveOn = false, logLiveTimer = null, logLiveBusy = false, logLiveGen = 0;
 let logLiveCursor = null;   /* 下次要向 /api/logs/live 要 seq > cursor 的行 */
 let logLiveBoot = null;     /* 设备 boot 序号：变了就清屏，识别重启 */
 let logFileText = "", logFileName = "", logLoadToken = 0;
+let logDlBusy = false;      /* 防连点：一次下载未结束前忽略再次点击 */
 let logSearchKw = "", logHits = [], logHitIdx = -1;
 
 function logsEsc(s) {
@@ -2856,9 +2858,59 @@ function logsJump(step) {
   $("log-search-count").textContent = (logHitIdx + 1) + "/" + n;
 }
 
-function logsDownloadFile() {
-  if (!logFileName) return;
-  window.open("/api/logs/file?f=" + encodeURIComponent(logFileName), "_blank");
+/* 下载状态提示：错误用 .slip 醒目色，普通提示用 .note */
+function logsDlMsg(text, isErr) {
+  const el = $("log-dl-msg");
+  if (!el) return;
+  el.textContent = text || "";
+  el.className = isErr ? "slip" : "note";
+}
+
+/* 手机浏览器下载：不再新开标签页（chunked + attachment 无 Content-Length 的
+ * 响应会让手机下载管理器卡在“下载中”）。改为页面内 fetch 成 Blob，
+ * 优先系统分享，不支持或失败再退回对象 URL 的 <a download>。 */
+async function logsDownloadFile() {
+  if (logDlBusy) return;
+  /* 点击瞬间锁定本次文件名：之后用户切换选中文件不影响这次下载 */
+  const name = logFileName;
+  if (!name) { logsDlMsg("未选择文件", true); return; }
+  const btn = $("log-download");
+  logDlBusy = true;
+  btn.disabled = true;
+  btn.textContent = "下载中…";
+  logsDlMsg("", false);
+  try {
+    const r = await fetch("/api/logs/file?f=" + encodeURIComponent(name), { cache: "no-store" });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const blob = await r.blob();
+    if (!blob.size) { logsDlMsg("文件为空，没有可下载内容", true); return; }
+    try {
+      const file = new File([blob], name, { type: "text/plain" });
+      if (navigator.canShare && navigator.canShare({ files: [file] })) {
+        await navigator.share({ files: [file], title: name });
+        logsDlMsg("已调起系统分享，保存到文件即可", false);
+        return;
+      }
+    } catch (err) {
+      if (err && err.name === "AbortError") { logsDlMsg("已取消下载", false); return; }
+      /* 其它分享异常（如用户手势过期）继续走对象 URL 下载兜底 */
+    }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    logsDlMsg("已开始下载 " + name, false);
+  } catch (err) {
+    logsDlMsg("下载失败：" + ((err && err.message) || "请求失败"), true);
+  } finally {
+    logDlBusy = false;
+    btn.disabled = false;
+    btn.textContent = "下载本文件";
+  }
 }
 
 function poll() { fetch(API).then(r => r.json()).then(f => { if (!lastFrame) applyFrame(f); }).catch(() => {}); }
@@ -3027,7 +3079,10 @@ window.addEventListener("DOMContentLoaded", () => {
   /* 日志 tab */
   $("log-live-btn").onclick = logsLiveToggle;
   $("log-live-view").addEventListener("scroll", logsFollowScroll);
-  $("log-file-sel").onchange = () => logsLoadFile($("log-file-sel").value);
+  $("log-file-sel").onchange = () => {
+    logsDlMsg("", false);  /* 换文件时清掉上一次的下载结果提示 */
+    logsLoadFile($("log-file-sel").value);
+  };
   $("log-reload").onclick = logsRefreshList;
   $("log-download").onclick = logsDownloadFile;
   $("log-search-btn").onclick = logsApplySearch;
