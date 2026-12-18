@@ -81,6 +81,7 @@ ctest --test-dir tests/native/build --output-on-failure
   `managed_components/`（已 gitignore）。PSRAM（octal/80MHz）与 `CAMERA_CORE1`
   固化在 `sdkconfig.defaults`，相机缓冲走 PSRAM。
 - 每次代码变更后，CMakeLists.txt中的“PROJECT_VER”必须加0.0.1；当有重大变更时，如新增模块、新增配置项等，必须加0.1.0。
+- 烧录动作交给我，不要自己操作。
 
 ## 代码组织纪律
 
@@ -227,9 +228,11 @@ main（编排/任务/WiFi/httpd）
 ## agent 协作规范（省 token 的分发方式）
 
 - 只读搜索分给 explore，代码修改分给 implementer，方案不明确的先给 planner；规划不在主对话里自己做，主对话只做拆解、分发、验收。
-- 子任务 prompt 只写目标、约束、文件路径，不贴代码和文档全文；子代理看不到本会话的对话、
-  memory 和 skill，需要的经验用文件路径指过去（memory 目录里的 .md、
-  `~/.claude/esp32-dev-standards.md`），让子代理自己 Read。
-- 子代理报告按其定义中的格式限长，主代理不把原文转抄进主对话。
+- 子任务 prompt 写清目标、范围（文件/章节）、约束、量化验收标准和输出文件；不贴代码和文档全文，不写"看文档自己找"这种空指令。
+- 项目规范（CLAUDE.md）子代理会自动加载，不要让它们重读；子代理看不到本会话对话、memory 和 skill，需要的经验给文件路径 + 关键词（如 EXPERIENCE.md、`~/.claude/esp32-dev-standards.md`），让它只读命中条目。
+- 同一批文件的任务串行；只有文件/构建目录完全不重叠时才并行。1–3 分钟的碎任务合并给同一个 implementer，减少重复读上下文。
+- 子代理报告按其定义格式限长，主代理不把原文转抄进主对话；"经验候选"由主代理核实后写 EXPERIENCE.md。
+- 主代理验收只读报告、关键 diff 片段和关键日志；规划文档和执行细节留在子代理/文档里，不全量读进主对话。
+- 验收不通过时优先 SendMessage 给原子代理补做（复用其上下文），不要另开新代理重复读文件。
 - 个别任务超出默认模型能力时，用 Agent tool 的 model 参数临时升档（frontmatter 默认档不变）。
 - 及时关闭子代理，避免占用资源。
