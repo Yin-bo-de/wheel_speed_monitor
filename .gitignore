@@ -19,3 +19,4 @@ esp32s3-cam/
 *.kicad_prl
 TempPrompt.md
 oled_display/OLED+0.96+case+modern+minimalist+final_stls/
+logs/
