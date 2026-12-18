@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "bench_cam.h"
+#include "bench_cam_pure.h"
 
 #include "cam_rate.h"
 #include "camera_drv.h"
@@ -256,21 +257,13 @@ static uint32_t capture_fps_locked(void)
 }
 
 /* 传感器与驱动给出的是大端 RGB565（高字节在前，见 img_converters 的默认
- * jpgSetRgb565BE），而槽的契约是小端 uint16（r5g6b5），拷贝时逐像素换字节。 */
-static void copy_rgb565_le(uint8_t *dst, const uint8_t *src, size_t len)
+ * jpgSetRgb565BE），而槽的契约是小端 uint16（r5g6b5），拷贝时逐像素换字节。
+ * 实现在 bench_cam_pure.h（固件与宿主测试共用），这里保留 noinline 薄包装让
+ * esp_timer 计时边界与反汇编核对对象（符号名）稳定。 */
+static void __attribute__((noinline)) copy_rgb565_le(uint8_t *dst, const uint8_t *src,
+                                                      size_t len)
 {
-    size_t i = 0;
-    for (; i + 4 <= len; i += 4) {
-        uint32_t v;
-        memcpy(&v, src + i, sizeof(v));
-        v = ((v & 0x00FF00FFu) << 8) | ((v >> 8) & 0x00FF00FFu);
-        memcpy(dst + i, &v, sizeof(v));
-    }
-    for (; i + 2 <= len; i += 2) {
-        uint8_t hi = src[i];
-        dst[i] = src[i + 1];
-        dst[i + 1] = hi;
-    }
+    bench_cam_copy_rgb565_le(dst, src, len);
 }
 
 /* 传感器 quality 4..63（值小画质高）→ jpge 1..100（值大画质高）。 */
@@ -818,37 +811,13 @@ static void build_preview(const uint8_t *src, uint16_t sw, uint16_t sh, uint8_t 
     if (dw <= 0 || dh <= 0) {
         return;
     }
-    const size_t sstride = (size_t)sw * 2u;
     const size_t dstride = (size_t)dw * 2u;
-    /* 累加和上界：scale²×63 = 1008（4×4），uint32 不会溢出。 */
-    const uint32_t shift = (scale == 4u) ? 4u : 2u;
-    const uint32_t half = 1u << (shift - 1u);
 
-    for (int y = 0; y < dh; y++) {
-        /* 行指针外提：每个输出行只算 scale 个输入行指针，内层不再重复乘行号。 */
-        const uint8_t *rows[4];
-        for (uint32_t sy = 0; sy < scale; sy++) {
-            rows[sy] = src + (size_t)((uint32_t)y * scale + sy) * sstride;
-        }
-        uint8_t *d = dst + (size_t)y * dstride;
-        for (int x = 0; x < dw; x++) {
-            uint32_t r = 0, g = 0, b = 0;
-            const size_t sx = (size_t)x * scale * 2u;
-            for (uint32_t sy = 0; sy < scale; sy++) {
-                const uint8_t *p = rows[sy] + sx;
-                for (uint32_t k = 0; k < scale; k++, p += 2u) {
-                    /* 直接对 r5/g6/b5 分量求和再移位，避免逐像素还原成 888 的乘法。 */
-                    r += (uint32_t)p[1] >> 3;
-                    g += (((uint32_t)p[1] & 7u) << 3) | ((uint32_t)p[0] >> 5);
-                    b += (uint32_t)p[0] & 31u;
-                }
-            }
-            uint16_t v = (uint16_t)(((r + half) >> shift) << 11) |
-                         (uint16_t)(((g + half) >> shift) << 5) |
-                         (uint16_t)((b + half) >> shift);
-            d[2 * x] = (uint8_t)(v & 0xFFu);
-            d[2 * x + 1] = (uint8_t)(v >> 8);
-        }
+    /* 像素缩放是逐像素热点，特化实现放在纯头文件里（见 bench_cam_pure.h）。 */
+    if (scale == 4u) {
+        bench_cam_scale_4x4(src, sw, sh, dst);
+    } else {
+        bench_cam_scale_2x2(src, sw, sh, dst);
     }
 
     if (!box_valid || bw <= 0.0f || bh <= 0.0f) {
