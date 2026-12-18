@@ -10,7 +10,8 @@
 
 /* 再小的画面连最小框都放不下，也不值得跑一遍搜索。 */
 #define TRACK_MIN_FRAME    32u
-/* 半分辨率下的最小框边长（对应原始分辨率 4 像素）。 */
+/* 搜索分辨率（1/ds）下的最小框边长：QVGA(ds=2) 对应原图 4px，
+ * VGA(ds=4) 对应原图 8px。 */
 #define TRACK_HALF_MIN_BOX 2
 /* 验证用 patch 缓冲边长：候选框再大也先最近邻抽稀到这个尺寸以内，
  * ZNCC 和直方图的逐像素开销因此有上界，与目标在画面里占多大无关。 */
@@ -48,7 +49,8 @@
 /* TRACK/LOST 运动残差门控：测量中心偏离预测中心超过
  * max(TRACK_MOTION_GATE_BOXES × max(bw,bh), TRACK_MOTION_GATE_MIN_PX)
  * 视为单帧跳到远处相似物。依据：局部搜索窗口半径约 local_ratio×框尺寸，
- * 超过约一个框尺寸的残差已超出正常运动模型（速度项已含预测），不再接受。 */
+ * 超过约一个框尺寸的残差已超出正常运动模型（速度项已含预测），不再接受。
+ * 下限 24 是 320 宽画面基准像素，内部乘 cfg_scale（VGA 有效 48px）。 */
 #define TRACK_MOTION_GATE_BOXES 1.0f
 #define TRACK_MOTION_GATE_MIN_PX 24.0f
 
@@ -58,7 +60,9 @@ static const float s_track_scales[] = { 0.80f, 0.90f, 1.00f, 1.12f, 1.25f };
 
 struct track_ctx_s {
     uint16_t      frame_w, frame_h;
-    uint16_t      hw, hh;          /* 隔点采样后的半分辨率尺寸 */
+    uint8_t       ds;              /* 搜索降采样步长：QVGA 2 / VGA 4 */
+    float         cfg_scale;       /* 配置像素单位换算：frame_w / 320.0f */
+    uint16_t      hw, hh;          /* 按 ds 抽样后的搜索分辨率尺寸 */
     track_cfg_t   cfg;
     track_ref_t   ref;
     bool          has_ref;
@@ -87,8 +91,8 @@ struct track_ctx_s {
     void             *clock_user;
 };
 
-/* 候选框。粗扫阶段坐标和尺寸是半分辨率像素；细扫结束后整体乘 2 换算成
- * 原始分辨率，之后的验证与位置/尺度细化都按整像素做。 */
+/* 候选框。粗扫阶段坐标和尺寸是搜索分辨率像素（1/ds）；粗扫结束后整体乘
+ * ds 换算成原始分辨率，之后的验证与位置/尺度细化都按整像素做。 */
 typedef struct {
     int16_t x, y, bw, bh;
     int16_t step;                  /* 粗扫步长，细扫时用来定范围 */
@@ -138,13 +142,23 @@ static inline size_t align4(size_t v)
     return (v + 3u) & ~(size_t)3u;
 }
 
+uint8_t track_search_ds(uint16_t frame_w, uint16_t frame_h)
+{
+    if (frame_w < TRACK_MIN_FRAME || frame_h < TRACK_MIN_FRAME) {
+        return 0u;
+    }
+    /* 搜索分辨率固定约 160×120：QVGA 每 2 像素取 1 点，VGA 每 4 像素取 1 点。 */
+    return (frame_w >= 640u) ? 4u : 2u;
+}
+
 static bool layout_calc(uint16_t w, uint16_t h, track_layout_t *lo)
 {
-    if (w < TRACK_MIN_FRAME || h < TRACK_MIN_FRAME) {
+    const uint8_t ds = track_search_ds(w, h);
+    if (ds == 0u) {
         return false;
     }
-    size_t hw = ((size_t)w + 1u) / 2u;
-    size_t hh = ((size_t)h + 1u) / 2u;
+    size_t hw = ((size_t)w + ds - 1u) / ds;
+    size_t hh = ((size_t)h + ds - 1u) / ds;
     size_t off = align4(sizeof(struct track_ctx_s));
     lo->integ = off;
     off = align4(off + (hw + 1u) * (hh + 1u) * sizeof(uint32_t));
@@ -156,15 +170,18 @@ static bool layout_calc(uint16_t w, uint16_t h, track_layout_t *lo)
 
 /* 统一的框尺寸规则：宽夹进 [min_box_px, max_box_px]，高按参考图宽高比
  * 推出并夹到 [2, frame_h]。以参考图比例作锚点——search_global 生成候选
- * 时用的就是它；若沿用候选自己漂掉的比例，半分辨率取整误差会被逐帧放大
+ * 时用的就是它；若沿用候选自己漂掉的比例，搜索分辨率取整误差会被逐帧放大
  * （真机日志 16x26 一路爬到 16x55）。 */
 static void box_size_clamp(const struct track_ctx_s *ctx, float in_w, float *out_w, float *out_h)
 {
+    /* 配置的框尺寸是 320 宽画面基准，按当前帧宽换算成原图像素。 */
+    const float min_w = (float)ctx->cfg.min_box_px * ctx->cfg_scale;
+    const float max_w = (float)ctx->cfg.max_box_px * ctx->cfg_scale;
     float w = in_w;
-    if (w < (float)ctx->cfg.min_box_px) {
-        w = (float)ctx->cfg.min_box_px;
-    } else if (w > (float)ctx->cfg.max_box_px) {
-        w = (float)ctx->cfg.max_box_px;
+    if (w < min_w) {
+        w = min_w;
+    } else if (w > max_w) {
+        w = max_w;
     }
     float h = w / ctx->ref.aspect;
     if (h < 2.0f) {
@@ -295,8 +312,10 @@ esp_err_t track_init(void *mem, size_t mem_size, uint16_t frame_w, uint16_t fram
     memset(ctx, 0, sizeof(*ctx));
     ctx->frame_w = frame_w;
     ctx->frame_h = frame_h;
-    ctx->hw = (uint16_t)(((uint32_t)frame_w + 1u) / 2u);
-    ctx->hh = (uint16_t)(((uint32_t)frame_h + 1u) / 2u);
+    ctx->ds = track_search_ds(frame_w, frame_h);
+    ctx->cfg_scale = (float)frame_w / 320.0f;
+    ctx->hw = (uint16_t)(((uint32_t)frame_w + ctx->ds - 1u) / ctx->ds);
+    ctx->hh = (uint16_t)(((uint32_t)frame_h + ctx->ds - 1u) / ctx->ds);
     ctx->integ = (uint32_t *)(void *)((uint8_t *)mem + lo.integ);
     ctx->patch = (uint8_t *)mem + lo.patch;
     if (cfg != NULL) {
@@ -379,25 +398,36 @@ void track_clear_ref(track_ctx_t *ctx)
     ctx->vx = ctx->vy = ctx->vw = ctx->vh = 0.0f;
 }
 
-/* 半分辨率反投影 + 积分图。置信度图不落盘：每个像素查完 lut 直接累加进
- * 积分图，省下 hw*hh 字节的 PSRAM，行为完全等价。 */
+/* 搜索分辨率（1/ds）反投影 + 积分图。置信度图不落盘：每个像素查完 lut
+ * 直接累加进积分图，省下 hw*hh 字节的 PSRAM，行为完全等价。 */
 static void build_integral(const struct track_ctx_s *ctx, const uint8_t *rgb565)
 {
     const int hw = ctx->hw;
     const int hh = ctx->hh;
     const int w1 = hw + 1;
+    const int ds = (int)ctx->ds;
+    const int fw = (int)ctx->frame_w;
+    const int fh = (int)ctx->frame_h;
     const size_t stride = (size_t)ctx->frame_w * 2u;
     uint32_t *integ = ctx->integ;
 
     memset(integ, 0, (size_t)w1 * sizeof(uint32_t));
     for (int j = 0; j < hh; j++) {
-        const uint8_t *src = rgb565 + (size_t)(2 * j) * stride;
+        int sy = j * ds;
+        if (sy >= fh) {
+            sy = fh - 1;
+        }
+        const uint8_t *src = rgb565 + (size_t)sy * stride;
         const uint32_t *prev = integ + (size_t)j * (size_t)w1;
         uint32_t *row = integ + (size_t)(j + 1) * (size_t)w1;
         uint32_t acc = 0;
         row[0] = 0;
         for (int i = 0; i < hw; i++) {
-            acc += track_ref_backproject(&ctx->ref, rd_px(src + (size_t)(2 * i) * 2u));
+            int sx = i * ds;
+            if (sx >= fw) {
+                sx = fw - 1;
+            }
+            acc += track_ref_backproject(&ctx->ref, rd_px(src + (size_t)sx * 2u));
             row[i + 1] = prev[i + 1] + acc;
         }
     }
@@ -524,14 +554,16 @@ static void scan_rect(const struct track_ctx_s *ctx, track_cands_t *list, int bw
     }
 }
 
-/* SEARCH：按参考图宽高比在 min_box..max_box 之间取几何级数尺度扫全图。 */
+/* SEARCH：按参考图宽高比在 min_box..max_box（320 宽基准 × cfg_scale）之间
+ * 取几何级数尺度扫全图，边长再除以 ds 落到搜索分辨率。 */
 static void search_global(const struct track_ctx_s *ctx, track_cands_t *list)
 {
-    const float max_px = (float)ctx->cfg.max_box_px;
-    float w = (float)ctx->cfg.min_box_px;
+    const float max_px = (float)ctx->cfg.max_box_px * ctx->cfg_scale;
+    float w = (float)ctx->cfg.min_box_px * ctx->cfg_scale;
+    const float ds = (float)ctx->ds;
     for (int guard = 0; guard < 48; guard++) {
-        int bw = (int)(w * 0.5f + 0.5f);
-        int bh = (int)(w / ctx->ref.aspect * 0.5f + 0.5f);
+        int bw = (int)(w / ds + 0.5f);
+        int bh = (int)(w / ctx->ref.aspect / ds + 0.5f);
         if (bw < TRACK_HALF_MIN_BOX) {
             bw = TRACK_HALF_MIN_BOX;
         }
@@ -559,23 +591,26 @@ static void search_global(const struct track_ctx_s *ctx, track_cands_t *list)
  * 尺度限制在 0.8..1.25。 */
 static void search_local(const struct track_ctx_s *ctx, float pcx, float pcy, track_cands_t *list)
 {
+    const float ds = (float)ctx->ds;
+    /* 最小基准边长 8 是 320 宽画面基准像素（VGA 有效 16px）。
+     * 下限必须按比例一起抬：只抬一个轴会改掉宽高比，粗扫候选跟着漂。 */
+    const float min_base = 8.0f * ctx->cfg_scale;
     float base_w = ctx->bw;
     float base_h = ctx->bh;
-    /* 下限 8 必须按比例一起抬：只抬一个轴会改掉宽高比，粗扫候选跟着漂。 */
     if (base_w > 0.0f && base_h > 0.0f) {
         const float min_side = (base_w < base_h) ? base_w : base_h;
-        if (min_side < 8.0f) {
-            const float s = 8.0f / min_side;
+        if (min_side < min_base) {
+            const float s = min_base / min_side;
             base_w *= s;
             base_h *= s;
         }
     } else {
-        base_w = 8.0f;
-        base_h = 8.0f;
+        base_w = min_base;
+        base_h = min_base;
     }
 
-    int ic = (int)(pcx * 0.5f);
-    int jc = (int)(pcy * 0.5f);
+    int ic = (int)(pcx / ds);
+    int jc = (int)(pcy / ds);
     if (ic < 0) {
         ic = 0;
     } else if (ic > (int)ctx->hw - 1) {
@@ -586,12 +621,12 @@ static void search_local(const struct track_ctx_s *ctx, float pcx, float pcy, tr
     } else if (jc > (int)ctx->hh - 1) {
         jc = (int)ctx->hh - 1;
     }
-    int rx = (int)(ctx->cfg.local_ratio * base_w * 0.5f + 0.5f);
-    int ry = (int)(ctx->cfg.local_ratio * base_h * 0.5f + 0.5f);
+    int rx = (int)(ctx->cfg.local_ratio * base_w / ds + 0.5f);
+    int ry = (int)(ctx->cfg.local_ratio * base_h / ds + 0.5f);
 
     for (int k = 0; k < TRACK_TRACK_SCALES_N; k++) {
-        int bw = (int)(base_w * s_track_scales[k] * 0.5f + 0.5f);
-        int bh = (int)(base_h * s_track_scales[k] * 0.5f + 0.5f);
+        int bw = (int)(base_w * s_track_scales[k] / ds + 0.5f);
+        int bh = (int)(base_h * s_track_scales[k] / ds + 0.5f);
         if (bw < TRACK_HALF_MIN_BOX) {
             bw = TRACK_HALF_MIN_BOX;
         }
@@ -755,20 +790,21 @@ static void copy_patch(const struct track_ctx_s *ctx, const uint8_t *rgb565, int
     *ph = nh;
 }
 
-/* 候选的窗口反投影均值。积分图是半分辨率的，框换算时取整，差一两像素对
- * 均值没有可见影响。 */
+/* 候选的窗口反投影均值。积分图是搜索分辨率（1/ds）的，框换算时取整，
+ * 差一两像素对均值没有可见影响。 */
 static float cand_score(const struct track_ctx_s *ctx, int x, int y, int w, int h)
 {
-    int hw = w / 2;
-    int hh = h / 2;
+    const int ds = (int)ctx->ds;
+    int hw = w / ds;
+    int hh = h / ds;
     if (hw < TRACK_HALF_MIN_BOX) {
         hw = TRACK_HALF_MIN_BOX;
     }
     if (hh < TRACK_HALF_MIN_BOX) {
         hh = TRACK_HALF_MIN_BOX;
     }
-    int hx = x / 2;
-    int hy = y / 2;
+    int hx = x / ds;
+    int hy = y / ds;
     if (hx > (int)ctx->hw - hw) {
         hx = (int)ctx->hw - hw;
     }
@@ -1129,8 +1165,8 @@ static void roi_prepare(struct track_ctx_s *ctx, const uint8_t *rgb565,
 
 /* 位置 + 尺度细化。
  * 反投影只认颜色：分不出"参考图自带的背景边角"和"画面背景"，对比度最优的
- * 框会系统性偏小一档，中心也只准到半分辨率网格的 2px；模板 ZNCC 对这两样
- * 都敏感（白条错开 2px 就掉到 0.5 以下），用它把框拉回参考图的构图。
+ * 框会系统性偏小一档，中心也只准到搜索网格的 ds 像素（QVGA 2px、VGA 4px）；
+ * 模板 ZNCC 对这两样都敏感（错开一格就掉到 0.5 以下），用它把框拉回参考图构图。
  * 搜索范围按框尺寸放大：用户裁图时目标未必正好居中。 */
 static void refine_local(struct track_ctx_s *ctx, const uint8_t *rgb565, track_cand_t *cand)
 {
@@ -1386,13 +1422,13 @@ esp_err_t track_process(track_ctx_t *ctx, const uint8_t *rgb565, uint16_t w, uin
     refine_cands(ctx, &cands);
     t_phase = prof_now(ctx);
     out->prof_coarse_us = t_phase - t_now;
-    /* 粗扫在半分辨率网格上结束，之后的验证与细化都按原始分辨率整像素做：
-     * 2px 的网格粒度对 ZNCC 太粗。 */
+    /* 粗扫在搜索分辨率网格上结束，之后的验证与细化都按原始分辨率整像素做：
+     * ds 像素的网格粒度（QVGA 2px、VGA 4px）对 ZNCC 太粗。 */
     for (int i = 0; i < cands.n; i++) {
-        cands.c[i].x = (int16_t)(cands.c[i].x * 2);
-        cands.c[i].y = (int16_t)(cands.c[i].y * 2);
-        cands.c[i].bw = (int16_t)(cands.c[i].bw * 2);
-        cands.c[i].bh = (int16_t)(cands.c[i].bh * 2);
+        cands.c[i].x = (int16_t)(cands.c[i].x * ctx->ds);
+        cands.c[i].y = (int16_t)(cands.c[i].y * ctx->ds);
+        cands.c[i].bw = (int16_t)(cands.c[i].bw * ctx->ds);
+        cands.c[i].bh = (int16_t)(cands.c[i].bh * ctx->ds);
     }
     /* 所有候选在初次验证前统一按尺寸规则夹取：验证指标、细化与最终上报
      * 必须针对同一个框，不能等兜底分支再改几何。 */
@@ -1490,8 +1526,9 @@ esp_err_t track_process(track_ctx_t *ctx, const uint8_t *rgb565, uint16_t w, uin
         const float mcy = (float)cand->y + (float)cand->bh * 0.5f;
         const float box_max = (float)(cand->bw > cand->bh ? cand->bw : cand->bh);
         float gate = TRACK_MOTION_GATE_BOXES * box_max;
-        if (gate < TRACK_MOTION_GATE_MIN_PX) {
-            gate = TRACK_MOTION_GATE_MIN_PX;
+        const float min_gate = TRACK_MOTION_GATE_MIN_PX * ctx->cfg_scale;
+        if (gate < min_gate) {
+            gate = min_gate;
         }
         const float dx = mcx - pcx;
         const float dy = mcy - pcy;

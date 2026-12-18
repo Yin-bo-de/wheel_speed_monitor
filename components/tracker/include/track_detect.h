@@ -1,9 +1,10 @@
 /*
  * track_detect：单帧检测 + 跟踪状态机（纯 C，无 IDF 依赖，宿主机可测）。
  *
- * 流程：半分辨率隔点反投影 → 积分图（任意窗口均值 O(1)）→ 搜索候选框
- * （SEARCH 全图多尺度，TRACK/LOST 只在预测位置附近）→ 原始分辨率上用
- * 模板 ZNCC + 颜色直方图交集验证 → α-β 滤波输出平滑框和像素速度。
+ * 流程：按搜索步长 ds 抽样反投影（搜索分辨率约 160×120：QVGA ds=2、
+ * VGA ds=4）→ 积分图（任意窗口均值 O(1)）→ 搜索候选框（SEARCH 全图多尺度，
+ * TRACK/LOST 只在预测位置附近）→ 原始分辨率上用模板 ZNCC + 颜色直方图交集
+ * 验证 → α-β 滤波输出平滑框和像素速度。cx/cy/w/h 都是原始帧像素。
  *
  * 组件内部不做任何动态分配：工作内存全部来自 track_init 给的 mem 块
  * （固件里放 PSRAM，宿主机测试用 malloc），用 track_ctx_size 问大小。
@@ -41,8 +42,11 @@ typedef struct {
     float    ncc_thr_track;   /* 跟踪态 ZNCC 基准门限（规则同上） */
     float    hist_thr;        /* 搜索态：颜色直方图匹配基准门限（权重 0.30） */
     float    hist_thr_track;  /* 跟踪态直方图基准门限（规则同上） */
-    uint16_t min_box_px;      /* 搜索态最小框边长（原始分辨率像素） */
-    uint16_t max_box_px;      /* 搜索态最大框边长 */
+    /* 框边长是「320 宽画面基准的 QVGA 等效像素」，组件内部乘
+     * frame_w/320.0f 换算成当前帧原图像素：QVGA 1:1、VGA ×2
+     * （默认 16..160 → VGA 有效 32..320）。默认值与 NVS 语义不变。 */
+    uint16_t min_box_px;      /* 搜索态最小框边长（320 宽基准） */
+    uint16_t max_box_px;      /* 搜索态最大框边长（320 宽基准） */
     uint8_t  lock_frames;     /* 连续命中多少帧才进入 TRACK */
     uint8_t  lost_grace;      /* 连续丢失多少帧后退出 TRACK */
     float    local_ratio;     /* 跟踪态搜索半径 = local_ratio × 框尺寸 */
@@ -82,7 +86,13 @@ typedef uint32_t (*track_clock_fn_t)(void *user);
 
 void      track_default_cfg(track_cfg_t *cfg);
 
-/* mem 块所需字节数；帧尺寸非法（小于 32）返回 0。 */
+/* 搜索降采样步长 ds：frame_w >= 640 用 4（VGA），否则用 2（QVGA），
+ * 使搜索分辨率恒约 160×120；帧尺寸非法（小于 32）返回 0。
+ * track_ctx_size / track_init 内部共用，调用方一般不需要直接调。 */
+uint8_t   track_search_ds(uint16_t frame_w, uint16_t frame_h);
+
+/* mem 块所需字节数；帧尺寸非法（小于 32）返回 0。
+ * 搜索分辨率相同（QVGA 320×240 与 VGA 640×480）时返回相同字节数。 */
 size_t    track_ctx_size(uint16_t frame_w, uint16_t frame_h);
 
 /* cfg 传 NULL 用默认配置。mem 不足返回 ESP_ERR_INVALID_SIZE，

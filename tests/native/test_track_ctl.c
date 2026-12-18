@@ -294,6 +294,90 @@ static void test_closed_loop_converges(void)
     TEST_ASSERT_TRUE(fabsf(dy) <= cfg.deadband_px + 0.5f);
 }
 
+/* 8. 死区按 320 宽画面基准换算：frame_w=640 时 deadband_px=6 等效 12px
+ *    （dx=10 不动、dx=14 动）；QVGA 下仍是 6px（dx=5 不动、dx=7 动）。 */
+static void test_deadband_scaled_for_vga(void)
+{
+    track_ctl_cfg_t cfg;
+    track_ctl_default_cfg(&cfg);
+    cfg.deadband_px = 6.0f;
+
+    track_ctl_t c;
+    track_ctl_out_t out;
+    uint32_t now = 1000;
+    track_ctl_reset(&c, 0.0f, 0.0f);
+
+    /* VGA：dx=10 在 12px 死区内（QVGA 下 10 > 6 会动） */
+    track_result_t r = make_res(640.0f / 2.0f + 10.0f, 480.0f / 2.0f);
+    for (int i = 0; i < 4; i++) {
+        track_ctl_update(&c, &cfg, &r, 640, 480, now, &out);
+        now += 33;
+        TEST_ASSERT_TRUE(out.active);
+        TEST_ASSERT_FALSE(out.holding);
+        TEST_ASSERT_EQUAL_FLOAT(0.0f, out.yaw_deg);
+        TEST_ASSERT_EQUAL_FLOAT(0.0f, out.pitch_deg);
+    }
+    /* dx=14 出死区才动 */
+    r = make_res(640.0f / 2.0f + 14.0f, 480.0f / 2.0f);
+    track_ctl_update(&c, &cfg, &r, 640, 480, now, &out);
+    TEST_ASSERT_TRUE(out.yaw_deg > 0.0f);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, out.pitch_deg);
+
+    /* QVGA：deadband=6 原样，dx=5 不动、dx=7 动 */
+    track_ctl_reset(&c, 0.0f, 0.0f);
+    now = 1000;
+    r = make_res(FW / 2.0f + 5.0f, FH / 2.0f);
+    for (int i = 0; i < 4; i++) {
+        track_ctl_update(&c, &cfg, &r, FW, FH, now, &out);
+        now += 33;
+        TEST_ASSERT_EQUAL_FLOAT(0.0f, out.yaw_deg);
+    }
+    r = make_res(FW / 2.0f + 7.0f, FH / 2.0f);
+    track_ctl_update(&c, &cfg, &r, FW, FH, now, &out);
+    TEST_ASSERT_TRUE(out.yaw_deg > 0.0f);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, out.pitch_deg);
+}
+
+/* 9. 同一归一化偏移在 320×240 与 640×480 下产生相同角度误差与积分增量：
+ *    f_px 与 dx 同乘 2，atan2 角度不变（fov 公式复核）。 */
+static void test_same_angle_qvga_vga(void)
+{
+    track_ctl_cfg_t cfg;
+    track_ctl_default_cfg(&cfg);
+    cfg.deadband_px = 6.0f; /* 320 基准：320 下 6px、640 下 12px，同一角度死区 */
+
+    track_ctl_t cq;
+    track_ctl_t cv;
+    track_ctl_out_t oq;
+    track_ctl_out_t ov;
+    track_ctl_reset(&cq, 0.0f, 0.0f);
+    track_ctl_reset(&cv, 0.0f, 0.0f);
+
+    /* 同一归一化偏移：中心右 40/下 20 @QVGA = 右 80/下 40 @VGA */
+    track_result_t rq = make_res(FW / 2.0f + 40.0f, FH / 2.0f + 20.0f);
+    track_result_t rv = make_res(640.0f / 2.0f + 80.0f, 480.0f / 2.0f + 40.0f);
+
+    uint32_t now = 1000;
+    for (int i = 0; i < 2; i++) { /* 预热拍 + 积分拍 */
+        track_ctl_update(&cq, &cfg, &rq, FW, FH, now, &oq);
+        track_ctl_update(&cv, &cfg, &rv, 640, 480, now, &ov);
+        now += 33;
+        TEST_ASSERT_EQUAL_INT((int)oq.active, (int)ov.active);
+        TEST_ASSERT_EQUAL_INT((int)oq.holding, (int)ov.holding);
+        TEST_ASSERT_FLOAT_WITHIN(0.001f, oq.yaw_deg, ov.yaw_deg);
+        TEST_ASSERT_FLOAT_WITHIN(0.001f, oq.pitch_deg, ov.pitch_deg);
+    }
+    TEST_ASSERT_TRUE(ov.yaw_deg > 0.0f);
+    TEST_ASSERT_TRUE(ov.pitch_deg > 0.0f);
+
+    /* 与理论单拍增量比对：误差不变 → 导数项 0，增量 = kp * err * dt */
+    const float f_px = (FW / 2.0f) / tanf(cfg.fov_h_deg * 0.5f * DEG2RAD);
+    const float err_yaw = atan2f(40.0f, f_px) * 57.29577951308232f;
+    const float err_pitch = atan2f(20.0f, f_px) * 57.29577951308232f;
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, cfg.kp * err_yaw * 0.033f, ov.yaw_deg);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, cfg.kp * err_pitch * 0.033f, ov.pitch_deg);
+}
+
 NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_deadband_holds, "test_deadband_holds", __LINE__);
     UnityDefaultTestRun(test_sign_convention, "test_sign_convention", __LINE__);
@@ -302,4 +386,6 @@ NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_hold_when_lost, "test_hold_when_lost", __LINE__);
     UnityDefaultTestRun(test_prime_after_reset, "test_prime_after_reset", __LINE__);
     UnityDefaultTestRun(test_closed_loop_converges, "test_closed_loop_converges", __LINE__);
+    UnityDefaultTestRun(test_deadband_scaled_for_vga, "test_deadband_scaled_for_vga", __LINE__);
+    UnityDefaultTestRun(test_same_angle_qvga_vga, "test_same_angle_qvga_vga", __LINE__);
 )

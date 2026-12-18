@@ -23,7 +23,7 @@ typedef struct {
     float    kp;            /* 位置误差增益 1/s */
     float    kd;            /* 误差变化率增益 */
     float    max_rate_dps;  /* 目标角最大变化速率 度/秒 */
-    float    deadband_px;   /* 像素死区 */
+    float    deadband_px;   /* 像素死区（320 宽画面基准，内部按 frame_w/320 换算） */
     float    max_angle_deg; /* 目标角限幅 ± */
     uint32_t hold_ms;       /* 保留字段：丢失保持时长 */
 } track_ctl_cfg_t;

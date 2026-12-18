@@ -73,12 +73,16 @@ void track_ctl_update(track_ctl_t *c, const track_ctl_cfg_t *cfg, const track_re
     }
 
     /* 针孔模型：焦距（像素）= 半宽 / tan(半视场角)。atan2(偏移, 焦距) 就是
-     * 物体相对光轴的方位角，y 向下所以画面下方为正。 */
+     * 物体相对光轴的方位角，y 向下所以画面下方为正。视场角是物理量：VGA 下
+     * frame_w 与 dx 同乘 2、f_px 同乘 2，atan2 角度误差不变。 */
     const float f_px = ((float)frame_w * 0.5f) / tanf(cfg->fov_h_deg * 0.5f * CTL_DEG2RAD);
     const float dx = res->cx - (float)frame_w * 0.5f;
     const float dy = res->cy - (float)frame_h * 0.5f;
-    const bool yaw_idle = fabsf(dx) < cfg->deadband_px;
-    const bool pitch_idle = fabsf(dy) < cfg->deadband_px;
+    /* deadband_px 保持 NVS/页面语义为「320 宽画面基准的像素」：QVGA 1:1、
+     * VGA ×2，同一角度死区，用户升级后手感不变。 */
+    const float dead_px = cfg->deadband_px * ((float)frame_w / 320.0f);
+    const bool yaw_idle = fabsf(dx) < dead_px;
+    const bool pitch_idle = fabsf(dy) < dead_px;
     const float err_yaw = yaw_idle ? 0.0f : atan2f(dx, f_px) * CTL_RAD2DEG;
     const float err_pitch = pitch_idle ? 0.0f : atan2f(dy, f_px) * CTL_RAD2DEG;
 
