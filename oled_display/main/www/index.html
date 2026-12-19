@@ -21,6 +21,13 @@
   .msg { font-size: 13px; margin-top: 8px; min-height: 18px; }
   .ok { color: #1a7f37; }
   .err { color: #c0392b; }
+  /* 控制台 / 日志 tab：吸顶固定，滚动中也能快速切回 */
+  .tabs { position: sticky; top: 0; z-index: 20; display: flex; gap: 6px;
+          padding: 10px 16px; margin: 0 -16px 12px; background: #f5f5f7; }
+  .tabs button { flex: 1; margin: 0; padding: 9px 12px; font-size: 14px;
+                 background: #e8e8ed; color: #1d1d1f; }
+  .tabs button.active { background: #0071e3; color: #fff; }
+  [hidden] { display: none !important; }
   .tag { display: inline-block; font-size: 12px; font-weight: 500; padding: 2px 9px;
          border-radius: 999px; background: #e8e8ed; color: #3a3a3c; margin-left: 6px;
          vertical-align: middle; }
@@ -62,7 +69,12 @@
 <body>
 <h1>OLED 轮速显示屏</h1>
 
-<section>
+<div class="tabs" role="tablist">
+  <button type="button" class="active" data-tab="console" role="tab" aria-selected="true">控制台</button>
+  <button type="button" data-tab="logs" role="tab" aria-selected="false">日志</button>
+</div>
+
+<section data-tab="console">
   <h2>姿态控制 <span class="tag" id="attState">连接中…</span></h2>
   <div class="att-grid">
     <canvas id="view3d" width="420" height="340"></canvas>
@@ -97,7 +109,7 @@
   </div>
 </section>
 
-<section>
+<section data-tab="console">
   <h2>设备信息</h2>
   <div class="row"><span>固件版本</span><b id="version">-</b></div>
   <div class="row"><span>IP 地址</span><b id="ip">-</b></div>
@@ -107,7 +119,7 @@
   <button class="gray" onclick="loadInfo()">刷新</button>
 </section>
 
-<section>
+<section data-tab="logs">
   <h2>实时日志 <span class="hint" id="log-live-status">未开始</span></h2>
   <div class="log-tools">
     <button id="log-live-btn">● 实时日志</button>
@@ -118,7 +130,7 @@
   <p class="hint">设备端环缓冲只有 128 行：长时间离开后回来，中间丢的行会用灰色分隔行标出；页面最多保留最近 1000 行。</p>
 </section>
 
-<section>
+<section data-tab="logs">
   <h2>历史日志</h2>
   <div class="log-tools">
     <select id="log-file-sel"></select>
@@ -144,7 +156,7 @@
   <div class="log-view" id="log-file-view"></div>
 </section>
 
-<section>
+<section data-tab="console">
   <h2>参数配置</h2>
   <form id="cfgForm" onsubmit="return saveCfg(event)">
     <label>WiFi 名称</label>
@@ -165,7 +177,7 @@
   </form>
 </section>
 
-<section>
+<section data-tab="console">
   <h2>固件升级</h2>
   <div class="row"><span>当前分区</span><b id="running">-</b></div>
   <div class="row"><span>备用分区</span><b id="other">-</b></div>
@@ -895,6 +907,36 @@ async function logsDownloadFile() {
     btn.textContent = "下载本文件";
   }
 }
+
+/* ---------------- 控制台 / 日志 tab ---------------- */
+
+let curTab = null;
+function showTab(name, keepHash) {
+  if (name !== "logs") name = "console";
+  document.querySelectorAll("section[data-tab]").forEach(sec => {
+    sec.hidden = sec.dataset.tab !== name;
+  });
+  document.querySelectorAll(".tabs button").forEach(btn => {
+    const on = btn.dataset.tab === name;
+    btn.classList.toggle("active", on);
+    btn.setAttribute("aria-selected", on ? "true" : "false");
+  });
+  if (curTab !== name) {
+    curTab = name;
+    window.scrollTo(0, 0);
+  }
+  if (!keepHash) {
+    history.replaceState(null, "",
+      name === "logs" ? "#logs" : location.pathname + location.search);
+  }
+}
+document.querySelectorAll(".tabs button").forEach(btn => {
+  btn.addEventListener("click", () => showTab(btn.dataset.tab));
+});
+window.addEventListener("hashchange", () => {
+  showTab(location.hash === "#logs" ? "logs" : "console", true);
+});
+showTab(location.hash === "#logs" ? "logs" : "console", true);
 
 drawAttitude(null);
 loadAtt();
