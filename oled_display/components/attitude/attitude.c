@@ -18,6 +18,17 @@ static float clampf(float v, float lo, float hi)
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
+static float wrap180(float a)
+{
+    while (a > 180.0f) {
+        a -= 360.0f;
+    }
+    while (a < -180.0f) {
+        a += 360.0f;
+    }
+    return a;
+}
+
 static bool normalize(float v[ATTITUDE_AXIS_COUNT])
 {
     float n2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
@@ -61,9 +72,15 @@ static float residual(const float m[ATTITUDE_AXIS_COUNT],
     return e;
 }
 
-/* 解 R_x(p) R_z(y) m = m0，返回弧度（yaw 绕 Z，pitch 绕 X）。 */
+/* 解 R_x(p) R_z(y) m = m0，返回弧度（yaw 绕 Z，pitch 绕 X）。
+ *
+ * 单个磁场向量本身存在镜像解：把机身俯仰 -74° 左右再转另一个 yaw，也能转到
+ * 同一方向。从 0 起算在 ±150° 以外会跳进镜像解（同时原代码 y 被钳在
+ * ±2rad≈±114.6°，大角度根本到不了）。用上一帧的角度作初值，连续旋转就能
+ * 沿正确分支跟过整个 ±180°；解算结果再折回 (-π, π]。 */
 static void solve_angles(const float m0_in[ATTITUDE_AXIS_COUNT],
                          const float m_in[ATTITUDE_AXIS_COUNT],
+                         float y_hint_rad, float p_hint_rad,
                          float *yaw_rad, float *pitch_rad)
 {
     float m0[ATTITUDE_AXIS_COUNT];
@@ -76,8 +93,8 @@ static void solve_angles(const float m0_in[ATTITUDE_AXIS_COUNT],
         return;
     }
 
-    float y = 0.0f;
-    float p = 0.0f;
+    float y = y_hint_rad;
+    float p = clampf(p_hint_rad, -1.6f, 1.6f);
     float f[ATTITUDE_AXIS_COUNT];
     for (int iter = 0; iter < ATT_MAX_ITER; iter++) {
         float err = residual(m, m0, y, p, f);
@@ -113,11 +130,17 @@ static void solve_angles(const float m0_in[ATTITUDE_AXIS_COUNT],
         /* 限步长：初始点离真值远时防止一步跳到镜像解 */
         y += clampf(dy, -0.5f, 0.5f);
         p += clampf(dp, -0.5f, 0.5f);
-        y = clampf(y, -2.0f, 2.0f);
         p = clampf(p, -1.6f, 1.6f);
         if (fabsf(dy) + fabsf(dp) < 1e-5f) {
             break;
         }
+    }
+    /* 不在迭代中夹 y：跨 ±180° 时解会越过 ±π，最后统一折回 */
+    while (y > ATT_PI) {
+        y -= 2.0f * ATT_PI;
+    }
+    while (y < -ATT_PI) {
+        y += 2.0f * ATT_PI;
     }
     *yaw_rad = y;
     *pitch_rad = p;
@@ -219,18 +242,25 @@ bool attitude_update(attitude_t *a, uint32_t now_ms,
 
     float m[ATTITUDE_AXIS_COUNT];
     memcpy(m, a->lp, sizeof(m));
+    float y_hint = 0.0f;
+    float p_hint = 0.0f;
+    if (a->have_angle) {
+        y_hint = -a->yaw_deg * (ATT_PI / 180.0f);
+        p_hint = -a->pitch_deg * (ATT_PI / 180.0f);
+    }
     float yaw_rad, pitch_rad;
-    solve_angles(a->ref, m, &yaw_rad, &pitch_rad);
+    solve_angles(a->ref, m, y_hint, p_hint, &yaw_rad, &pitch_rad);
 
     /* 解出的 y 是绕 +Z 的右旋角，+ 为左转；p 绕 +X，+ 为抬头。
      * 换成页面/车端的约定：+ 右转、+ 前倾。 */
-    float yaw = -yaw_rad * ATT_DEG;
+    float yaw = wrap180(-yaw_rad * ATT_DEG);
     float pitch = -pitch_rad * ATT_DEG;
-    yaw = clampf(yaw, -180.0f, 180.0f);
     pitch = clampf(pitch, -90.0f, 90.0f);
 
     if (a->have_angle) {
-        a->yaw_deg += ATT_ANGLE_ALPHA * (yaw - a->yaw_deg);
+        /* 跨 ±180° 时按最短路径平滑，否则会绕远路转一整圈 */
+        a->yaw_deg = wrap180(a->yaw_deg +
+                             ATT_ANGLE_ALPHA * wrap180(yaw - a->yaw_deg));
         a->pitch_deg += ATT_ANGLE_ALPHA * (pitch - a->pitch_deg);
     } else {
         a->yaw_deg = yaw;

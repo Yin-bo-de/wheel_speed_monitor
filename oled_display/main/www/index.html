@@ -495,9 +495,9 @@ function applyAtt(d) {
     $("attBias").textContent = fmtVec(d.gyro_bias, 2) + " dps";
     $("attTemp").textContent = Number(d.temp_c).toFixed(1) + " °C";
     $("attHint").textContent = "MPU6050 六轴：pitch 由重力参考，稳定不漂；" +
-      "yaw 是陀螺积分的相对角度，时间长了会慢慢漂。" +
-      (d.mag_fusion ? "磁力计正在以很小权重修正 yaw，漂移会被慢慢拉回；" +
-        "磁场被干扰时自动暂停修正。"
+      "yaw 由三轴陀螺按 100Hz 投影到竖直轴积分，停稳时自动跟踪零偏。" +
+      (d.mag_fusion ? "磁力计在线：转动时暂停修正（避免滞后拖慢 yaw），" +
+        "停稳后以小权重把缓慢漂移拉回；磁场异常时跳过修正。"
                     : "未检测到磁力计，yaw 只靠陀螺积分。") +
       "校准期间车端两路自控舵机自动回中立位，C3 掉线或数据无效时也会回中。";
   } else if (isQmc) {
@@ -528,8 +528,10 @@ function applyAtt(d) {
   drawAttitude(d);
 }
 
+let attBusy = false;
 async function loadAtt() {
-  if (document.hidden) return;
+  if (document.hidden || attBusy) return;
+  attBusy = true;
   try {
     const r = await fetch("/api/attitude", { cache: "no-store" });
     if (!r.ok) throw new Error("HTTP " + r.status);
@@ -537,6 +539,8 @@ async function loadAtt() {
   } catch (e) {
     $("attState").textContent = "页面连不上设备";
     $("attState").className = "tag err";
+  } finally {
+    attBusy = false;
   }
 }
 
@@ -952,7 +956,7 @@ showTab(location.hash === "#logs" ? "logs" : "console", true);
 
 drawAttitude(null);
 loadAtt();
-setInterval(loadAtt, 200);
+setInterval(loadAtt, 100);
 
 loadInfo();
 setInterval(loadInfo, 3000);

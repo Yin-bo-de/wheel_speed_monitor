@@ -1,17 +1,22 @@
 /* imu_fusion：MPU6050 陀螺 + 加速度互补滤波（纯 C，宿主机可测）。
  *
  * 输出约定与 QMC 路径一致：
- *   yaw_deg   + = 向右转（陀螺 Z 轴积分，相对开机/校准零点）
+ *   yaw_deg   + = 向右转（相对开机/校准零点）
  *   pitch_deg + = 向前倾（加速度计重力参考 + 陀螺短时积分）
  *
  * 为什么这样分工：
  *   - 俯仰有重力做绝对参考，长时间不漂，手抖/车体振动也能压住；
- *   - 航向没有绝对参考，只能积分陀螺，时间长了会漂；靠开机 3 秒校准
- *     估计零偏 + 页面一键校准重新归零来兜底。
+ *   - 航向没有绝对参考，靠三轴角速度投影到重力竖直轴后积分：板子倾斜时
+ *     只积分 gz 会少 cos(tilt)，投影后左右旋转比例才是对的；
+ *   - 航向时间长了仍会漂：开机 3 秒校准估零偏，停稳时再用低通角速度慢跟踪
+ *     零偏（温升会让零偏变）；页面一键校准可随时重新归零。
  *
- * QMC5883P 融合入口：imu_fusion_set_heading() 由 attitude_link 在磁力计
- * 在线且磁场无干扰时按小权重每拍调用，用来慢修 yaw 漂移；磁力计不在线
- * 就退化成纯陀螺积分，不影响主链。 */
+ * 采样率要求：调用方按 MPU6050 的输出率（100Hz，10ms）喂数据。20Hz 采样会
+ * 把中间 4 帧角速度整段丢掉，快转时积分误差和延迟都会明显变大。
+ *
+ * QMC5883P 融合入口：imu_fusion_set_heading() 由 attitude_link 在停稳且
+ * 磁场无干扰时按小权重调用，用来慢修 yaw 漂移；磁力计不在线就退化成
+ * 纯陀螺积分，不影响主链。 */
 #ifndef IMU_FUSION_H
 #define IMU_FUSION_H
 
@@ -36,9 +41,13 @@ typedef struct {
 
 typedef struct {
     float gyro_bias[3];
+    float gyro_lp[3];       /* 低通后的角速度：静止检测与零偏慢跟踪 */
+    float acc_norm_lp;      /* 低通后的加速度模长 */
+    float up_lp[3];         /* 低通归一化的重力方向（世界竖直轴在本体系投影） */
+    uint32_t still_ms;      /* 连续静止时长 */
     float yaw_deg;
     float pitch_deg;        /* 内部绝对俯仰，未减零点 */
-    float roll_deg;
+    float roll_deg;         /* 内部绝对横滚，未减零点 */
     float pitch_offset_deg; /* 校准姿态的俯仰，输出时减掉 */
     bool ready;
     bool calibrating;

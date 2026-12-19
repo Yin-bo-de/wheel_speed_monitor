@@ -42,6 +42,18 @@ static void settle(imu_fusion_t *f, uint32_t *t, const float gyro[3],
     }
 }
 
+/* 100Hz（10ms）喂数：与固件真实采样率一致 */
+static void calibrate_100hz(imu_fusion_t *f, uint32_t *t, const float accel[3],
+                            imu_fusion_out_t *out)
+{
+    float zero[3] = {0.0f, 0.0f, 0.0f};
+    for (int i = 0; i <= 300; i++) {
+        imu_fusion_update(f, *t, zero, accel, out);
+        *t += 10;
+    }
+    TEST_ASSERT_TRUE(out->valid);
+}
+
 static void test_calibration_zeros_and_bias(void)
 {
     imu_fusion_t f;
@@ -153,6 +165,93 @@ static void test_invalid_input(void)
     TEST_ASSERT_FALSE(out.valid);
 }
 
+/* 100Hz 采样 + 变速转动：积分应吻合理想积分（20Hz 采样会丢中间样本） */
+static void test_yaw_100hz_variable_rate(void)
+{
+    imu_fusion_t f;
+    uint32_t t = 0;
+    imu_fusion_init(&f, t, 3000);
+    imu_fusion_out_t out;
+    calibrate_100hz(&f, &t, LEVEL, &out);
+
+    double expected = 0.0;
+    for (int i = 0; i < 200; i++) {
+        float ts = (float)i * 0.01f;
+        float rate = 60.0f + 40.0f * sinf(2.0f * PI_F * 0.5f * ts);
+        float gyro[3] = {0.0f, 0.0f, -rate}; /* 右转取负 */
+        imu_fusion_update(&f, t, gyro, LEVEL, &out);
+        expected += (double)rate * 0.01;
+        t += 10;
+    }
+    TEST_ASSERT_FLOAT_WITHIN(1.5f, (float)expected, out.yaw_deg);
+    TEST_ASSERT_FLOAT_WITHIN(0.5f, 0.0f, out.pitch_deg);
+}
+
+/* 板子倾斜时只积 gz 会少 cos(tilt)；投影到重力竖直轴后应转满 */
+static void test_yaw_tilt_compensation(void)
+{
+    imu_fusion_t f;
+    uint32_t t = 0;
+    imu_fusion_init(&f, t, 3000);
+    imu_fusion_out_t out;
+
+    float accel[3];
+    accel_for_pitch(30.0f, accel);
+    calibrate_100hz(&f, &t, accel, &out);
+
+    /* 前倾 30° 时 up 在本体系 = [0, -0.5, 0.866]；绕世界竖直轴 90°/s 右转 */
+    float gyro[3] = {0.0f, 90.0f * sinf(30.0f * PI_F / 180.0f),
+                     -90.0f * cosf(30.0f * PI_F / 180.0f)};
+    for (int i = 0; i < 100; i++) {
+        imu_fusion_update(&f, t, gyro, accel, &out);
+        t += 10;
+    }
+    TEST_ASSERT_FLOAT_WITHIN(1.5f, 90.0f, out.yaw_deg);
+}
+
+/* 温升导致零偏缓慢变化：停稳时应被慢跟踪吃掉，航向漂移有界并收住 */
+static void test_still_bias_tracking(void)
+{
+    imu_fusion_t f;
+    uint32_t t = 0;
+    imu_fusion_init(&f, t, 3000);
+    imu_fusion_out_t out;
+    calibrate_100hz(&f, &t, LEVEL, &out);
+
+    float gyro[3] = {0.0f, 0.0f, 0.6f}; /* 温升后 z 轴多出 0.6°/s */
+    for (int i = 0; i < 1000; i++) {
+        imu_fusion_update(&f, t, gyro, LEVEL, &out);
+        t += 10;
+    }
+    float yaw_10s = out.yaw_deg;
+    float bias_10s = out.gyro_bias[2];
+    for (int i = 0; i < 1000; i++) {
+        imu_fusion_update(&f, t, gyro, LEVEL, &out);
+        t += 10;
+    }
+    TEST_ASSERT_FLOAT_WITHIN(0.08f, 0.6f, bias_10s);
+    TEST_ASSERT_TRUE(fabsf(yaw_10s) < 2.5f);
+    TEST_ASSERT_TRUE(fabsf(out.yaw_deg - yaw_10s) < 0.05f);
+}
+
+/* 正常转动不能被当成零偏吃掉 */
+static void test_motion_not_absorbed_as_bias(void)
+{
+    imu_fusion_t f;
+    uint32_t t = 0;
+    imu_fusion_init(&f, t, 3000);
+    imu_fusion_out_t out;
+    calibrate_100hz(&f, &t, LEVEL, &out);
+
+    float gyro[3] = {0.0f, 0.0f, -30.0f};
+    for (int i = 0; i < 200; i++) {
+        imu_fusion_update(&f, t, gyro, LEVEL, &out);
+        t += 10;
+    }
+    TEST_ASSERT_FLOAT_WITHIN(1.5f, 60.0f, out.yaw_deg);
+    TEST_ASSERT_FLOAT_WITHIN(0.05f, 0.0f, out.gyro_bias[2]);
+}
+
 NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_calibration_zeros_and_bias,
                         "test_calibration_zeros_and_bias", __LINE__);
@@ -163,4 +262,12 @@ NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_heading_correction_hook,
                         "test_heading_correction_hook", __LINE__);
     UnityDefaultTestRun(test_invalid_input, "test_invalid_input", __LINE__);
+    UnityDefaultTestRun(test_yaw_100hz_variable_rate,
+                        "test_yaw_100hz_variable_rate", __LINE__);
+    UnityDefaultTestRun(test_yaw_tilt_compensation,
+                        "test_yaw_tilt_compensation", __LINE__);
+    UnityDefaultTestRun(test_still_bias_tracking, "test_still_bias_tracking",
+                        __LINE__);
+    UnityDefaultTestRun(test_motion_not_absorbed_as_bias,
+                        "test_motion_not_absorbed_as_bias", __LINE__);
 )

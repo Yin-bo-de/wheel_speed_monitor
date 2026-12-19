@@ -74,3 +74,21 @@
 - 结论/做法：不要把 QVGA raw 的 8/1/1（也不要 JPEG 的 30MHz 组）直接套给 VGA RGB565。v1.12.6 已回退 `TRACK_CAM_RES=CFG_CAM_RES_QVGA`、camera_drv 恢复原样；后续 VGA 提帧要另找能出帧的组合（更低目标或单独参数试探）或另走方案。
 - 验证：logs/log_20261218_23 3.log boot #99 L662-670（PLL 日志 → frames=0 → grab failed 3 次 → state=fail）。
 - 参考：main/bench_cam.h 注释；progress/Tracker_progress.md 第 16 节；docs/2026-12-18-VGA追踪档卡顿诊断与提帧实验方案.md。
+
+### EXP-20261219-01 磁力计解算单向量有镜像解，且原代码把 yaw 迭代值钳在 ±2rad（±114.6°）
+- 场景：C3 `attitude.c` 解算 QMC5883P 航向/俯仰（`solve_angles` 从 0 起算、迭代中 `y = clampf(y, -2.0f, 2.0f)`）。
+- 现象：左右转超过约 115° yaw 被硬钳；超过约 150° 从 0 起算的高斯-牛顿跳进镜像解（如真值 170° 解成 yaw -131° + pitch -74°）。辅助慢修时会把陀螺算出的正确 yaw 慢慢拖到这个错误值。
+- 根因：单磁场向量区分不了"大 yaw"与"俯仰 -74° + 另一 yaw"两个解；迭代初值为 0 且 y 被钳在 ±2rad。
+- 做法：`solve_angles` 接收上一帧 yaw/pitch 作初值（连续跟踪正确分支），迭代中不夹 y，结束时折回 (-π, π]；`attitude_update` 角度平滑改为走最短路径 wrap180。
+- 验证：`test_yaw_full_turn_tracking`（50ms/帧 3° 连转 360° 最大误差 <12°，停稳回零 <1.5°；旧代码必失败）；其余 attitude 测试全过。
+
+### EXP-20261219-02 C3 姿态 yaw 漂移/不跟手来自采样率、阻塞发送与无温漂跟踪（v0.6.3 修复）
+- 根因：① attitude 任务 50ms 才读一次 100Hz 的 MPU6050，动 5 丢 4，快转积分误差大且至少 50ms 延迟；② WS 发送（最长阻塞 100ms）放在采样循环里，链路一慢就丢积分段；③ OLED 每 200ms 一次 1025B 整帧 I2C 占总线约 23ms，卡住采样；④ 只有开机 3s 零偏校准，温升后零偏变、停着也漂。
+- 做法：采样/积分改 10ms（100Hz）并用 `esp_timer_get_time()/1000` 取真实 dt；WS 上行拆到独立 `att_tx` 任务 50Hz；SSD1306 改 128B 分块发送；`imu_fusion` 增加停稳零偏慢跟踪（低通残差 <2dps、加速度模长门限、连续 400ms、τ=2.5s）；yaw 用三轴角速度点乘低通重力方向积分，补偿倾斜；修正 `accel_roll_deg` 与陀螺 Y 轴反向的问题。
+- 验证：`test_yaw_100hz_variable_rate`、`test_yaw_tilt_compensation`、`test_still_bias_tracking`、`test_motion_not_absorbed_as_bias` 通过；`oled_display` 固件编译通过；真机效果待烧录验证。
+
+### EXP-20261219-03 磁力计慢修只能在停稳后做，否则转动中会把 yaw 往回拖
+- 场景：`attitude_link.c` 用 QMC 航向按权重 0.03/50ms（τ≈1.7s）慢修 MPU yaw。
+- 根因：QMC 路径有 `ATT_LP_ALPHA=0.35` + `ATT_ANGLE_ALPHA=0.4` 两层滤波，60°/s 转动时稳态滞后约 10°；转动中持续修正会把融合 yaw 往回拖成 10° 级滞后，停下后再慢慢爬回，表现为"不跟手 + 漂移"。
+- 做法：修正前要求角速度残差 <3dps 连续 300ms（等 QMC 滞后跟上），再检查磁航向与陀螺航向偏差 ≤8°（防止磁场干扰/解算跳分支），原有模长偏离 20% 门限保留；停稳后仍按 0.03/50ms 拉回残差。
+- 验证：逻辑审阅与单测通过；磁场干扰场景的实车效果待验证（真机若仍被磁环境带偏，把 `app_cfg.h` 的 `APP_CFG_ATT_MAG_FUSION` 置 0 即纯陀螺 + 停稳零偏跟踪）。

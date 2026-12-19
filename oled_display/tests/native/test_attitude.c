@@ -151,6 +151,53 @@ static void test_recalibrate_at_angle(void)
     TEST_ASSERT_FLOAT_WITHIN(0.5f, 0.0f, out.pitch_deg);
 }
 
+static float wrap180f(float a)
+{
+    while (a > 180.0f) {
+        a -= 360.0f;
+    }
+    while (a < -180.0f) {
+        a += 360.0f;
+    }
+    return a;
+}
+
+/* 连续转一整圈：经过 114°、150° 和 ±180° 都不能跳镜像解 */
+static void test_yaw_full_turn_tracking(void)
+{
+    attitude_t a;
+    uint32_t t = 0;
+    attitude_init(&a, t, 3000);
+    calibrate(&a, &t);
+
+    attitude_out_t out;
+    float m[3];
+    float max_err = 0.0f;
+    float max_pitch = 0.0f;
+    /* 50ms 一帧、每帧右转 3°（60°/s），120 帧转满 360° */
+    for (int i = 1; i <= 120; i++) {
+        float true_yaw = wrap180f(3.0f * (float)i);
+        rotated_mag(true_yaw, 0.0f, m);
+        attitude_update(&a, t, m, &out);
+        t += 50;
+        /* 磁力计低通 + 角度平滑在 60°/s 下约 10° 稳态滞后，属既有滤波设计 */
+        float err = fabsf(wrap180f(out.yaw_deg - true_yaw));
+        if (err > max_err) {
+            max_err = err;
+        }
+        if (fabsf(out.pitch_deg) > max_pitch) {
+            max_pitch = fabsf(out.pitch_deg);
+        }
+    }
+    TEST_ASSERT_TRUE(max_err < 12.0f);
+    TEST_ASSERT_TRUE(max_pitch < 3.0f);
+    /* 停下来后应回到起点，而不是卡在镜像解 */
+    rotated_mag(0.0f, 0.0f, m);
+    settle(&a, &t, m, &out);
+    TEST_ASSERT_FLOAT_WITHIN(1.5f, 0.0f, out.yaw_deg);
+    TEST_ASSERT_FLOAT_WITHIN(1.5f, 0.0f, out.pitch_deg);
+}
+
 NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_calibration_zeroes_attitude,
                         "test_calibration_zeroes_attitude", __LINE__);
@@ -160,4 +207,6 @@ NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_invalid_mag, "test_invalid_mag", __LINE__);
     UnityDefaultTestRun(test_recalibrate_at_angle, "test_recalibrate_at_angle",
                         __LINE__);
+    UnityDefaultTestRun(test_yaw_full_turn_tracking,
+                        "test_yaw_full_turn_tracking", __LINE__);
 )

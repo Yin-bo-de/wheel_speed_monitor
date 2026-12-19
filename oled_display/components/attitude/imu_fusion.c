@@ -5,9 +5,19 @@
 #include <string.h>
 
 #define IMU_RAD2DEG (180.0f / 3.14159265358979323846f)
-#define IMU_ACC_TAU_S 0.25f /* 加速度计修正时间常数，50ms 一拍约 0.83 预测权重 */
+#define IMU_ACC_TAU_S 0.25f /* 加速度计修正时间常数，10ms 一拍预测权重约 0.96 */
 #define IMU_DEADZONE_DEG 0.3f
 #define IMU_MAX_DT_S 0.2f
+
+/* 停稳零偏慢跟踪：开机 3 秒标定挡不住温升/上电后的零偏变化，停着也会慢慢
+ * 漂。陀螺低通残差小于阈值且加速度模长接近 1g 连续 400ms 后，用低通角速度
+ * 反推零偏（时间常数 2.5s）。阈值只吸收慢残差（含上电时没拿稳导致标定偏了
+ * 1-2dps 的情况），正常转身远大于它，不会被当成零偏吃掉。 */
+#define IMU_STILL_GYRO_DPS 2.0f
+#define IMU_STILL_ACC_TOL_G 0.06f
+#define IMU_STILL_HOLD_MS 400u
+#define IMU_BIAS_TAU_S 2.5f
+#define IMU_GYRO_LP_TAU_S 0.2f
 
 static float clampf(float v, float lo, float hi)
 {
@@ -32,11 +42,29 @@ static float accel_pitch_deg(const float a[3])
     return atan2f(-a[1], horizontal) * IMU_RAD2DEG;
 }
 
-/* +roll = 右侧下沉；当前不参与舵机控制，仅留给页面/将来 3D 用 */
+/* +roll = 右侧下沉；之前符号与陀螺 Y 轴相反，两个修正项互相打架 */
 static float accel_roll_deg(const float a[3])
 {
     float horizontal = sqrtf(a[1] * a[1] + a[2] * a[2]);
-    return atan2f(a[0], horizontal) * IMU_RAD2DEG;
+    return atan2f(-a[0], horizontal) * IMU_RAD2DEG;
+}
+
+/* 用低通后的加速度单位向量作为"世界竖直方向在本体系的投影"。水平时是
+ * [0,0,1]，板子倾斜时用它点乘三轴角速度得到绕竖直轴的航向角速度，不会
+ * 只积 gz 而少一个 cos(tilt)。相比用融合 pitch/roll 反推，避免机身俯仰
+ * 状态下转动时角速度分量被误当成横滚角速度、反过来污染竖直轴。 */
+static void up_lp_normalize(float u[3])
+{
+    float n = sqrtf(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+    if (n > 0.5f && isfinite(n)) {
+        u[0] /= n;
+        u[1] /= n;
+        u[2] /= n;
+    } else {
+        u[0] = 0.0f;
+        u[1] = 0.0f;
+        u[2] = 1.0f;
+    }
 }
 
 void imu_fusion_begin_calib(imu_fusion_t *f, uint32_t now_ms)
@@ -56,6 +84,12 @@ void imu_fusion_begin_calib(imu_fusion_t *f, uint32_t now_ms)
     memset(f->gyro_bias, 0, sizeof(f->gyro_bias));
     memset(f->gyro_sum, 0, sizeof(f->gyro_sum));
     memset(f->accel_sum, 0, sizeof(f->accel_sum));
+    memset(f->gyro_lp, 0, sizeof(f->gyro_lp));
+    f->acc_norm_lp = 1.0f;
+    f->up_lp[0] = 0.0f;
+    f->up_lp[1] = 0.0f;
+    f->up_lp[2] = 1.0f;
+    f->still_ms = 0;
 }
 
 void imu_fusion_init(imu_fusion_t *f, uint32_t now_ms, uint32_t calib_ms)
@@ -115,6 +149,19 @@ bool imu_fusion_update(imu_fusion_t *f, uint32_t now_ms,
         f->calibrating = false;
         f->have_last = true;
         f->last_ms = now_ms;
+        float acc_norm = sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+        f->acc_norm_lp = (acc_norm > 0.01f) ? acc_norm : 1.0f;
+        if (acc_norm > 0.01f) {
+            for (int i = 0; i < 3; i++) {
+                f->up_lp[i] = a[i] / acc_norm;
+            }
+        } else {
+            f->up_lp[0] = 0.0f;
+            f->up_lp[1] = 0.0f;
+            f->up_lp[2] = 1.0f;
+        }
+        memcpy(f->gyro_lp, f->gyro_bias, sizeof(f->gyro_lp));
+        f->still_ms = 0;
         out->calibrating = false;
         out->calib_elapsed_ms = f->calib_ms;
     }
@@ -139,16 +186,54 @@ bool imu_fusion_update(imu_fusion_t *f, uint32_t now_ms,
 
     float pitch_acc = accel_pitch_deg(accel_g);
     float roll_acc = accel_roll_deg(accel_g);
+    float acc_norm = sqrtf(an2);
 
     if (dt > 0.0f) {
-        /* 右转 = 绕 +Z 负方向，所以 gz 取负 */
-        f->yaw_deg = wrap180(f->yaw_deg - gz * dt);
-
         float pitch_pred = f->pitch_deg - gx * dt;
         float roll_pred = f->roll_deg + gy * dt;
         float alpha = 1.0f - dt / (IMU_ACC_TAU_S + dt);
         f->pitch_deg = alpha * pitch_pred + (1.0f - alpha) * pitch_acc;
         f->roll_deg = alpha * roll_pred + (1.0f - alpha) * roll_acc;
+
+        /* 更新低通重力方向（世界竖直轴在本体系投影），再把三轴角速度投到
+         * 竖直轴上；右转 = 绕世界 +Z 负方向，取负积分 */
+        float klp = dt / (IMU_GYRO_LP_TAU_S + dt);
+        for (int i = 0; i < 3; i++) {
+            f->up_lp[i] += klp * (accel_g[i] / acc_norm - f->up_lp[i]);
+        }
+        up_lp_normalize(f->up_lp);
+        float yaw_rate = gx * f->up_lp[0] + gy * f->up_lp[1] +
+                         gz * f->up_lp[2];
+        f->yaw_deg = wrap180(f->yaw_deg - yaw_rate * dt);
+
+        /* 停稳时慢跟踪零偏：未转动时低通残差就是零偏的缓慢变化 */
+        for (int i = 0; i < 3; i++) {
+            f->gyro_lp[i] += klp * (gyro_dps[i] - f->gyro_lp[i]);
+        }
+        f->acc_norm_lp += klp * (acc_norm - f->acc_norm_lp);
+        float max_res = 0.0f;
+        for (int i = 0; i < 3; i++) {
+            float r = fabsf(f->gyro_lp[i] - f->gyro_bias[i]);
+            if (r > max_res) {
+                max_res = r;
+            }
+        }
+        bool still = max_res < IMU_STILL_GYRO_DPS &&
+                     fabsf(f->acc_norm_lp - 1.0f) < IMU_STILL_ACC_TOL_G;
+        if (!still) {
+            f->still_ms = 0;
+        } else {
+            uint32_t dms = (uint32_t)(dt * 1000.0f + 0.5f);
+            if (f->still_ms < IMU_STILL_HOLD_MS + 1000u) {
+                f->still_ms += dms;
+            }
+            if (f->still_ms >= IMU_STILL_HOLD_MS) {
+                float kb = dt / (IMU_BIAS_TAU_S + dt);
+                for (int i = 0; i < 3; i++) {
+                    f->gyro_bias[i] += kb * (f->gyro_lp[i] - f->gyro_bias[i]);
+                }
+            }
+        }
     } else {
         /* 时间戳没推进（或间隔过大）：只做少量加速度修正，不积角度 */
         f->pitch_deg += 0.2f * (pitch_acc - f->pitch_deg);

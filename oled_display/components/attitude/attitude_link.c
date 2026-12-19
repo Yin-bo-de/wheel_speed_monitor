@@ -1,9 +1,19 @@
 /* attitude_link 实现：见头文件注释。
  *
  * 主源与磁力计慢修的关系：
- *   MPU6050 负责跟手（陀螺积分 + 重力修正 pitch），磁力计只以很小的权重把
- *   yaw 往绝对航向拉，压住积分漂移。两者共用同一条 I2C 总线（0x68/0x2C），
- *   磁力计掉线不影响主链，只会退化成纯陀螺积分。
+ *   MPU6050 负责跟手（100Hz 陀螺积分 + 重力修正 pitch/roll），磁力计只以很小
+ *   的权重把 yaw 往绝对航向拉，压住积分漂移。两者共用同一条 I2C 总线
+ *   （0x68/0x2C），磁力计掉线不影响主链，只会退化成纯陀螺积分。
+ *
+ * 为什么磁力计只在停稳时修正：
+ *   磁力计路径有低通 + 角度平滑（合计约 0.2s 滞后），转动中修正会一直把 yaw
+ *   往回拖，表现就是"不跟手"、停下来后还会继续爬；另外磁场受干扰时航向会
+ *   偏，停稳时若偏差超过门限也整拍跳过，不让磁力计把好好的陀螺航向带跑。
+ *
+ * 采样与发送分离：
+ *   采样任务按 100Hz 积分（匹配 MPU6050 的输出率），WS 发送拆到独立任务、
+ *   50Hz 发最新快照。esp_websocket_client_send_text 在链路拥塞时最多阻塞到
+ *   发送超时，放在采样循环里会把积分拖出缺口（丢角度、漂移、卡顿）。
  *
  * 坐标对齐：两条路径的 yaw 都以各自校准姿态为零点，所以第一次拿到两边都
  * 有效的帧时记一个固定偏移（MPU yaw - QMC yaw），之后磁力计值加上偏移再
@@ -17,6 +27,7 @@
 #include "app_cfg.h"
 #include "attitude.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "feed_ws.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -28,9 +39,18 @@
 static const char *TAG = "attlink";
 
 #define ATT_RETRY_MS 2000
-#define ATT_FAIL_LIMIT 20    /* 连续 20 拍（约 1s）读不到才判传感器掉线 */
-#define ATT_STALE_MS 1000    /* 超过 1s 没有新有效帧，姿态判失效，车端回中 */
-#define ATT_MAG_HOLD_MS 1000 /* 最近 1s 内修正过才算磁力计在参与 */
+#define ATT_FAIL_HOLD_MS 1000 /* 连续 1s 读不到才判传感器掉线 */
+#define ATT_STALE_MS 1000     /* 超过 1s 没有新有效帧，姿态判失效，车端回中 */
+#define ATT_QMC_PERIOD_MS 50  /* QMC5883P 轮询节拍：attitude.c 滤波系数按 50ms 标定 */
+#define ATT_MAG_FAIL_LIMIT (ATT_FAIL_HOLD_MS / ATT_QMC_PERIOD_MS)
+#define ATT_TX_PERIOD_MS 20   /* WS 姿态帧 50Hz（车端 50ms 采样一拍） */
+
+/* 磁力计慢修门控：角速度残差低于此值并连续保持 QUIET_HOLD_MS 才修正，
+ * 等磁力计自身的低通滞后跟上，转动中不拖 yaw；修之前再核对磁航向与陀螺
+ * 航向的偏差，超过 MAX_ERR_DEG 视为磁场干扰/解算异常，整拍跳过。 */
+#define ATT_MAG_QUIET_DPS 3.0f
+#define ATT_MAG_QUIET_HOLD_MS 300
+#define ATT_MAG_MAX_ERR_DEG 8.0f
 
 /* 配置里只允许三选一，写错在编译期就报出来，别等上板才发现 */
 #if (APP_CFG_ATT_SOURCE != APP_CFG_ATT_SRC_MPU6050) && \
@@ -66,7 +86,7 @@ static attitude_snapshot_t s_snap;
 static volatile bool s_calib_req;
 static uint32_t s_next_retry_ms;
 static uint32_t s_last_ok_ms;
-static uint32_t s_fail_count;
+static uint32_t s_fail_since_ms;
 static uint32_t s_init_fails;
 
 /* 磁力计作为 MPU 辅助源的状态 */
@@ -74,7 +94,8 @@ static bool s_mag_ok;
 static uint32_t s_mag_next_ms;
 static uint32_t s_mag_fails;
 static uint32_t s_mag_init_fails;
-static uint32_t s_mag_corr_ms;
+static bool s_mag_quiet;
+static uint32_t s_mag_quiet_since_ms;
 static bool s_off_valid;
 static float s_off_deg;
 static float s_norm_ref;
@@ -91,9 +112,11 @@ static float s_temp_c;
 static reading_t s_last_reading;
 static bool s_have_last_reading;
 
+/* 用微秒定时器取毫秒：FreeRTOS tick 是 10ms，直接拿它算 dt 在 100Hz 采样下
+ * 分辨率太粗，esp_timer 是 1ms（积分误差校验靠真实经过时间） */
 static uint32_t now_ms(void)
 {
-    return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+    return (uint32_t)(esp_timer_get_time() / 1000);
 }
 
 static float wrap180(float a)
@@ -156,6 +179,8 @@ static void init_qmc_state(uint32_t t)
     s_off_valid = false;
     s_norm_ref_valid = false;
     s_qmc_calib_prev = false;
+    s_mag_quiet = false;
+    s_mag_quiet_since_ms = 0;
     attitude_init(&s_qmc, t, ATTITUDE_LINK_CALIB_MS);
 }
 
@@ -166,7 +191,7 @@ static bool init_mpu_primary(uint32_t t)
     }
     s_src = ATTITUDE_SOURCE_MPU6050;
     s_sensor_ok = true;
-    s_fail_count = 0;
+    s_fail_since_ms = 0;
     s_init_fails = 0;
     s_last_ok_ms = 0;
     s_have_last_reading = false;
@@ -183,7 +208,7 @@ static bool init_qmc_primary(uint32_t t)
     }
     s_src = ATTITUDE_SOURCE_QMC5883P;
     s_sensor_ok = true;
-    s_fail_count = 0;
+    s_fail_since_ms = 0;
     s_init_fails = 0;
     s_last_ok_ms = 0;
     s_have_last_reading = false;
@@ -222,7 +247,8 @@ static void mag_assist_stop(void)
     s_off_valid = false;
     s_norm_ref_valid = false;
     s_qmc_calib_prev = false;
-    s_mag_corr_ms = 0;
+    s_mag_quiet = false;
+    s_mag_quiet_since_ms = 0;
 }
 
 static void mag_assist_try(uint32_t t)
@@ -235,7 +261,7 @@ static void mag_assist_try(uint32_t t)
         s_mag_fails = 0;
         s_mag_init_fails = 0;
         init_qmc_state(t);
-        ESP_LOGI(TAG, "磁力计上线，3 秒参考校准后开始慢修 yaw");
+        ESP_LOGI(TAG, "磁力计上线，3 秒参考校准后开始慢修 yaw（仅停稳时）");
         return;
     }
     s_mag_init_fails++;
@@ -317,13 +343,32 @@ static read_status_t read_qmc(uint32_t t, reading_t *r)
     return READ_OK;
 }
 
-/* 磁力计慢修：主源每拍调用一次。磁干扰或校准中整拍跳过，只做减法不做加法 */
+/* 停稳判定：角速度残差低于门限并连续保持一段时间，才允许磁力计修正 */
+static bool mag_quiet_ok(uint32_t t)
+{
+    float gx = s_gyro_dps[0] - s_gyro_bias[0];
+    float gy = s_gyro_dps[1] - s_gyro_bias[1];
+    float gz = s_gyro_dps[2] - s_gyro_bias[2];
+    float rate = sqrtf(gx * gx + gy * gy + gz * gz);
+    if (rate > ATT_MAG_QUIET_DPS) {
+        s_mag_quiet = false;
+        return false;
+    }
+    if (!s_mag_quiet) {
+        s_mag_quiet = true;
+        s_mag_quiet_since_ms = t;
+        return false;
+    }
+    return (uint32_t)(t - s_mag_quiet_since_ms) >= ATT_MAG_QUIET_HOLD_MS;
+}
+
+/* 磁力计慢修：主源每 50ms 调用一次。磁干扰、停稳门控不满足或校准中整拍跳过 */
 static void mag_assist_step(uint32_t t, const reading_t *mpu_r)
 {
     attitude_out_t o;
     read_status_t st = poll_qmc(t, &o);
     if (st == READ_ERR) {
-        if (++s_mag_fails >= ATT_FAIL_LIMIT) {
+        if (++s_mag_fails >= ATT_MAG_FAIL_LIMIT) {
             ESP_LOGW(TAG, "磁力计连续读取失败，暂停修正并重试");
             mag_assist_stop();
             s_mag_next_ms = t + APP_CFG_ATT_MAG_RETRY_MS;
@@ -362,14 +407,20 @@ static void mag_assist_step(uint32_t t, const reading_t *mpu_r)
             s_norm_ref * (APP_CFG_ATT_MAG_DEV_PCT / 100.0f)) {
         return; /* 磁场被电机/舵机电流带偏，这拍不修 */
     }
+    if (!mag_quiet_ok(t)) {
+        return; /* 在转动或刚停下：磁力计的滞后会把 yaw 往回拖，不修 */
+    }
     if (!s_off_valid) {
         s_off_deg = wrap180(mpu_r->yaw_deg - o.yaw_deg);
         s_off_valid = true;
         ESP_LOGI(TAG, "磁力计航向对齐：偏移 %.1f°", (double)s_off_deg);
     }
-    imu_fusion_set_heading(&s_mpu, wrap180(o.yaw_deg + s_off_deg),
-                          APP_CFG_ATT_MAG_WEIGHT);
-    s_mag_corr_ms = t;
+    float heading = wrap180(o.yaw_deg + s_off_deg);
+    float err = wrap180(heading - mpu_r->yaw_deg);
+    if (fabsf(err) > ATT_MAG_MAX_ERR_DEG) {
+        return; /* 磁航向和陀螺航向差太多：磁干扰或解算跳分支，别把 yaw 带跑 */
+    }
+    imu_fusion_set_heading(&s_mpu, heading, APP_CFG_ATT_MAG_WEIGHT);
 }
 
 static void send_imu_frame(const attitude_snapshot_t *s)
@@ -391,7 +442,7 @@ static void send_imu_frame(const attitude_snapshot_t *s)
     (void)feed_ws_send_text(json, (size_t)n);
 }
 
-static void publish_and_send(uint32_t t, const reading_t *r, attitude_source_t src,
+static void publish_snapshot(uint32_t t, const reading_t *r, attitude_source_t src,
                              bool calibrating, uint32_t calib_elapsed,
                              uint32_t calib_total)
 {
@@ -409,8 +460,8 @@ static void publish_and_send(uint32_t t, const reading_t *r, attitude_source_t s
         s.roll_deg = r->roll_deg;
         s.samples = r->samples;
     }
-    s.mag_fusion = s.source == ATTITUDE_SOURCE_MPU6050 && s_mag_ok &&
-                   s_mag_corr_ms != 0 && (t - s_mag_corr_ms) < ATT_MAG_HOLD_MS;
+    /* 磁力计在线即显示已启用融合（校准后停稳时才真正修正，转动中暂停是设计行为） */
+    s.mag_fusion = s.source == ATTITUDE_SOURCE_MPU6050 && s_mag_ok;
     if (s.source == ATTITUDE_SOURCE_MPU6050) {
         memcpy(s.accel_g, s_accel_g, sizeof(s.accel_g));
         memcpy(s.gyro_dps, s_gyro_dps, sizeof(s.gyro_dps));
@@ -436,13 +487,16 @@ static void publish_and_send(uint32_t t, const reading_t *r, attitude_source_t s
         s.valid = false;
     }
     snapshot_put(&s);
-    send_imu_frame(&s);
 }
 
+/* 采样与积分任务：100Hz 读 MPU 并推进融合，10ms 更新快照；
+ * QMC 主源与磁力计辅助都按 50ms 节拍（attitude.c 滤波系数按 50ms 标定）。 */
 static void attitude_task(void *arg)
 {
     (void)arg;
     TickType_t last = xTaskGetTickCount();
+    uint32_t last_qmc_ms = 0;
+    bool have_qmc_poll = false;
 
     for (;;) {
         vTaskDelayUntil(&last, pdMS_TO_TICKS(ATTITUDE_LINK_PERIOD_MS));
@@ -451,7 +505,7 @@ static void attitude_task(void *arg)
         if (!s_sensor_ok) {
             if (t >= s_next_retry_ms) {
                 if (try_init_primary(t)) {
-                    /* 初始化成功，落到下面的采样流程 */
+                    have_qmc_poll = false; /* 新上线，下一拍按 50ms 节拍读 QMC */
                 } else {
                     if (s_init_fails == 0 || (s_init_fails % 10) == 0) {
                         ESP_LOGW(TAG, "未检测到 MPU6050/QMC5883P，%dms 后重试",
@@ -462,7 +516,7 @@ static void attitude_task(void *arg)
                 }
             }
             if (!s_sensor_ok) {
-                publish_and_send(t, NULL, ATTITUDE_SOURCE_NONE, true, 0,
+                publish_snapshot(t, NULL, ATTITUDE_SOURCE_NONE, true, 0,
                                  ATTITUDE_LINK_CALIB_MS);
                 continue;
             }
@@ -484,48 +538,78 @@ static void attitude_task(void *arg)
                 attitude_begin_calib(&s_qmc, t);
             }
             s_have_last_reading = false;
+            s_fail_since_ms = 0;
             ESP_LOGI(TAG, "手动校准开始（%s%s）", source_name(s_src),
                      s_mag_ok ? " + 磁力计" : "");
         }
 
-        read_status_t st;
-        reading_t r;
-        memset(&r, 0, sizeof(r));
         if (s_src == ATTITUDE_SOURCE_MPU6050) {
-            st = read_mpu(t, &r);
-        } else {
-            st = read_qmc(t, &r);
+            reading_t r;
+            memset(&r, 0, sizeof(r));
+            read_status_t st = read_mpu(t, &r);
+            if (st == READ_OK) {
+                s_fail_since_ms = 0;
+                s_last_ok_ms = t;
+                s_last_reading = r;
+                s_have_last_reading = true;
+            } else if (st == READ_ERR) {
+                if (s_fail_since_ms == 0) {
+                    s_fail_since_ms = t;
+                }
+                if ((uint32_t)(t - s_fail_since_ms) >= ATT_FAIL_HOLD_MS) {
+                    ESP_LOGE(TAG, "%s 连续读取失败，转重试", source_name(s_src));
+                    mpu6050_deinit();
+                    mag_assist_stop();
+                    s_sensor_ok = false;
+                    s_src = ATTITUDE_SOURCE_NONE;
+                    s_have_last_reading = false;
+                    s_fail_since_ms = 0;
+                    s_next_retry_ms = t + ATT_RETRY_MS;
+                    publish_snapshot(t, NULL, ATTITUDE_SOURCE_NONE, true, 0,
+                                     ATTITUDE_LINK_CALIB_MS);
+                    continue;
+                }
+            }
         }
 
-        if (st == READ_OK) {
-            s_fail_count = 0;
-            s_last_ok_ms = t;
-            s_last_reading = r;
-            s_have_last_reading = true;
-        } else if (st == READ_ERR) {
-            if (++s_fail_count >= ATT_FAIL_LIMIT) {
-                ESP_LOGE(TAG, "%s 连续读取失败，转重试", source_name(s_src));
-                if (s_src == ATTITUDE_SOURCE_MPU6050) {
-                    mpu6050_deinit();
-                } else {
-                    qmc5883p_deinit();
+        bool qmc_due = !have_qmc_poll ||
+                       (uint32_t)(t - last_qmc_ms) >= ATT_QMC_PERIOD_MS;
+        if (qmc_due) {
+            last_qmc_ms = t;
+            have_qmc_poll = true;
+            if (s_src == ATTITUDE_SOURCE_QMC5883P) {
+                reading_t r;
+                memset(&r, 0, sizeof(r));
+                read_status_t st = read_qmc(t, &r);
+                if (st == READ_OK) {
+                    s_fail_since_ms = 0;
+                    s_last_ok_ms = t;
+                    s_last_reading = r;
+                    s_have_last_reading = true;
+                } else if (st == READ_ERR) {
+                    if (s_fail_since_ms == 0) {
+                        s_fail_since_ms = t;
+                    }
+                    if ((uint32_t)(t - s_fail_since_ms) >= ATT_FAIL_HOLD_MS) {
+                        ESP_LOGE(TAG, "%s 连续读取失败，转重试", source_name(s_src));
+                        qmc5883p_deinit();
+                        mag_assist_stop();
+                        s_sensor_ok = false;
+                        s_src = ATTITUDE_SOURCE_NONE;
+                        s_have_last_reading = false;
+                        s_fail_since_ms = 0;
+                        s_next_retry_ms = t + ATT_RETRY_MS;
+                        publish_snapshot(t, NULL, ATTITUDE_SOURCE_NONE, true, 0,
+                                         ATTITUDE_LINK_CALIB_MS);
+                        continue;
+                    }
                 }
-                mag_assist_stop();
-                s_sensor_ok = false;
-                s_src = ATTITUDE_SOURCE_NONE;
-                s_have_last_reading = false;
-                s_next_retry_ms = t + ATT_RETRY_MS;
-                publish_and_send(t, NULL, ATTITUDE_SOURCE_NONE, true, 0,
-                                 ATTITUDE_LINK_CALIB_MS);
-                continue;
+            } else if (s_mag_ok && s_have_last_reading) {
+                mag_assist_step(t, &s_last_reading);
             }
         }
 
         const reading_t *rp = s_have_last_reading ? &s_last_reading : NULL;
-        if (rp != NULL && s_src == ATTITUDE_SOURCE_MPU6050 && s_mag_ok) {
-            mag_assist_step(t, rp);
-        }
-
         bool calibrating = false;
         uint32_t total = ATTITUDE_LINK_CALIB_MS;
         uint32_t elapsed = 0;
@@ -544,7 +628,22 @@ static void attitude_task(void *arg)
                 elapsed = e > total ? total : e;
             }
         }
-        publish_and_send(t, rp, s_src, calibrating, elapsed, total);
+        publish_snapshot(t, rp, s_src, calibrating, elapsed, total);
+    }
+}
+
+/* 姿态上行任务：与采样解耦，链路阻塞最多拖慢/丢掉几帧上行，不影响 100Hz 积分 */
+static void attitude_tx_task(void *arg)
+{
+    (void)arg;
+    TickType_t last = xTaskGetTickCount();
+    for (;;) {
+        vTaskDelayUntil(&last, pdMS_TO_TICKS(ATT_TX_PERIOD_MS));
+        attitude_snapshot_t s;
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s = s_snap;
+        xSemaphoreGive(s_lock);
+        send_imu_frame(&s);
     }
 }
 
@@ -560,6 +659,10 @@ esp_err_t attitude_link_start(void)
     s_snap.calib_total_ms = ATTITUDE_LINK_CALIB_MS;
     if (xTaskCreate(attitude_task, "attitude", 4096, NULL, 5, NULL) != pdPASS) {
         return ESP_ERR_NO_MEM;
+    }
+    /* 3072：只做 JSON 格式化 + WS 发送，不碰 I2C/融合 */
+    if (xTaskCreate(attitude_tx_task, "att_tx", 3072, NULL, 4, NULL) != pdPASS) {
+        ESP_LOGW(TAG, "att_tx task create failed, IMU uplink disabled");
     }
     return ESP_OK;
 }

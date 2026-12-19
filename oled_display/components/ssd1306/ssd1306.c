@@ -95,16 +95,31 @@ esp_err_t ssd1306_init(void)
     return ESP_OK;
 }
 
+#define SSD1306_TX_CHUNK 128
+
 esp_err_t ssd1306_write_fb(const uint8_t fb[SSD1306_FB_SIZE])
 {
     if (!s_inited) {
         return ESP_ERR_INVALID_STATE;
     }
-    /* 列 0..127、页 0..7 的整屏窗口，然后一次性灌整帧 */
+    /* 列 0..127、页 0..7 的整屏窗口，然后分块灌整帧：400kHz 下 1KB 整帧要占
+     * 总线约 23ms，和 100Hz 的 IMU 采样共用 I2C 时会让姿态任务每 200ms 卡
+     * 一下、丢掉陀螺样本。128B 一块约 3ms，高优先级采样任务能在块间插进来读
+     * 传感器；SSD1306 地址自动递增，每块带一次 0x40 控制字节即可。 */
     static const uint8_t window_cmds[] = {0x21, 0x00, 0x7F, 0x22, 0x00, 0x07};
     ESP_RETURN_ON_ERROR(send_cmds(window_cmds, sizeof(window_cmds)),
                         TAG, "window");
     s_tx[0] = 0x40; /* Co=0, D/C#=1：后面全是数据 */
-    memcpy(s_tx + 1, fb, SSD1306_FB_SIZE);
-    return i2c_master_transmit(s_dev, s_tx, SSD1306_FB_SIZE + 1, 1000);
+    size_t off = 0;
+    while (off < SSD1306_FB_SIZE) {
+        size_t n = SSD1306_FB_SIZE - off;
+        if (n > SSD1306_TX_CHUNK) {
+            n = SSD1306_TX_CHUNK;
+        }
+        memcpy(s_tx + 1, fb + off, n);
+        ESP_RETURN_ON_ERROR(i2c_master_transmit(s_dev, s_tx, n + 1, 1000),
+                            TAG, "data");
+        off += n;
+    }
+    return ESP_OK;
 }
