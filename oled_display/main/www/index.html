@@ -16,6 +16,7 @@
   .hint { font-size: 12px; color: #86868b; margin-top: 2px; }
   button { margin-top: 14px; padding: 10px 18px; font-size: 15px; border: 0; border-radius: 8px; background: #0071e3; color: #fff; }
   button.gray { background: #86868b; }
+  button.inv-on { background: #1a7f37; }
   button:disabled { opacity: .5; }
   progress { width: 100%; margin-top: 10px; }
   .msg { font-size: 13px; margin-top: 8px; min-height: 18px; }
@@ -103,6 +104,13 @@
         <span class="hint" id="calibHint">保持静止 3 秒</span>
       </div>
       <div class="msg" id="calibMsg"></div>
+      <div style="display:flex;gap:10px;align-items:center;margin-top:10px;flex-wrap:wrap">
+        <button id="invYawBtn" class="gray" type="button" aria-pressed="false" onclick="toggleDirInv('yaw')">反转 yaw：关</button>
+        <button id="invPitchBtn" class="gray" type="button" aria-pressed="false" onclick="toggleDirInv('pitch')">反转 pitch：关</button>
+        <span class="hint" id="invHint">上行方向：yaw 正常 / pitch 正常</span>
+      </div>
+      <div class="msg" id="invMsg"></div>
+      <p class="hint" id="invDesc">方向反转只作用于上报给 S3 的姿态角（yaw → 自控 1 / GPIO2，pitch → 自控 2 / GPIO48，自控舵机来源为 IMU 时生效），页面数值与 3D 模型仍是传感器原始姿态；开关状态存 NVS，重启保持。</p>
       <p class="hint" id="attHint">开机自动用前 3 秒的静止姿态做零点；校准期间车端两路
         自控舵机自动回中立位，C3 掉线或数据无效时车端也会回中。</p>
     </div>
@@ -463,6 +471,62 @@ function fmtVec(v, digits) {
   return v.map(x => Number(x).toFixed(digits)).join(" / ");
 }
 
+/* 上行 yaw/pitch 方向反转：只影响 C3 → S3 的 IMU 帧，页面数值与 3D 模型
+ * 仍显示传感器原始姿态；状态由设备 NVS 持久化 */
+const attInvert = { yaw: false, pitch: false };
+let invBusy = false;
+
+function renderInv() {
+  for (const axis of ["yaw", "pitch"]) {
+    const on = !!attInvert[axis];
+    const btn = $(axis === "yaw" ? "invYawBtn" : "invPitchBtn");
+    if (!btn) continue;
+    btn.classList.toggle("inv-on", on);
+    btn.setAttribute("aria-pressed", on ? "true" : "false");
+    btn.textContent = (axis === "yaw" ? "反转 yaw" : "反转 pitch") + (on ? "：开" : "：关");
+  }
+  const hint = $("invHint");
+  if (hint) {
+    hint.textContent = "上行方向：" +
+      (attInvert.yaw ? "yaw 反转" : "yaw 正常") + " / " +
+      (attInvert.pitch ? "pitch 反转" : "pitch 正常");
+  }
+}
+
+async function toggleDirInv(axis) {
+  if (invBusy) return;
+  const msg = $("invMsg");
+  const next = { yaw: attInvert.yaw, pitch: attInvert.pitch };
+  next[axis] = !next[axis];
+  invBusy = true;
+  $("invYawBtn").disabled = true;
+  $("invPitchBtn").disabled = true;
+  msg.className = "msg";
+  msg.textContent = "切换中……";
+  try {
+    const r = await fetch("/api/attitude/invert", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(next),
+    });
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error || ("HTTP " + r.status));
+    attInvert.yaw = !!d.invert_yaw;
+    attInvert.pitch = !!d.invert_pitch;
+    msg.className = "msg ok";
+    msg.textContent = "已切换：" + (attInvert.yaw ? "yaw 反转" : "yaw 正常") +
+      " / " + (attInvert.pitch ? "pitch 反转" : "pitch 正常");
+  } catch (e) {
+    msg.className = "msg err";
+    msg.textContent = "切换失败：" + (e.message || e);
+  } finally {
+    invBusy = false;
+    $("invYawBtn").disabled = false;
+    $("invPitchBtn").disabled = false;
+    renderInv();
+  }
+}
+
 function applyAtt(d) {
   const stateEl = $("attState");
   let text, cls;
@@ -519,6 +583,11 @@ function applyAtt(d) {
   else if (d.valid) pct = 100;
   $("attBar").style.width = pct + "%";
   $("calibBtn").disabled = !!d.calibrating;
+  if (!invBusy && typeof d.invert_yaw === "boolean" && typeof d.invert_pitch === "boolean") {
+    attInvert.yaw = d.invert_yaw;
+    attInvert.pitch = d.invert_pitch;
+    renderInv();
+  }
   if (d.calibrating) {
     $("calibHint").textContent = "保持静止，剩余 " +
       ((total - done) / 1000).toFixed(1) + " 秒";
@@ -955,6 +1024,7 @@ window.addEventListener("hashchange", () => {
 showTab(location.hash === "#logs" ? "logs" : "console", true);
 
 drawAttitude(null);
+renderInv();
 loadAtt();
 setInterval(loadAtt, 100);
 

@@ -62,4 +62,9 @@ void attitude_link_snapshot(attitude_snapshot_t *out);
 /* 请求重新校准：下一拍开始 3 秒采集，期间车端舵机立即回中。 */
 void attitude_link_request_calib(void);
 
+/* 上行 IMU 帧的 yaw/pitch 方向反转开关（只影响发给 S3 的角度，
+ * 快照与页面显示保持原始姿态）。 */
+void attitude_link_set_invert(bool invert_yaw, bool invert_pitch);
+void attitude_link_get_invert(bool *invert_yaw, bool *invert_pitch);
+
 #endif /* ATTITUDE_LINK_H */

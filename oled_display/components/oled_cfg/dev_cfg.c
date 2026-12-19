@@ -55,3 +55,14 @@ float dev_cfg_diam_mm(const dev_cfg_t *c)
 {
     return (float)c->diam_x10 / 10.0f;
 }
+
+void dev_cfg_invert_dir(bool invert_yaw, bool invert_pitch,
+                        float *yaw_deg, float *pitch_deg)
+{
+    if (invert_yaw && yaw_deg != NULL) {
+        *yaw_deg = -*yaw_deg;
+    }
+    if (invert_pitch && pitch_deg != NULL) {
+        *pitch_deg = -*pitch_deg;
+    }
+}

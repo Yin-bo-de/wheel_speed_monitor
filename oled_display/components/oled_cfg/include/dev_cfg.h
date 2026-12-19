@@ -27,6 +27,10 @@ typedef struct {
     char server_uri[DEV_CFG_URI_MAX + 1];
     uint32_t diam_x10;      /* 轮胎直径 0.1mm */
     uint32_t disconnect_ms; /* 断开判定阈值 */
+    /* 上行 IMU 帧 yaw/pitch 方向反转（只反发给 S3 的自控舵机角度，
+     * 页面与快照仍显示传感器原始姿态），NVS 持久化 */
+    bool att_invert_yaw;
+    bool att_invert_pitch;
 } dev_cfg_t;
 
 /* 纯 C 侧的基础默认值；实际生效的编译期默认值见 app_cfg.h（dev_cfg_store 覆盖） */
@@ -36,5 +40,10 @@ void dev_cfg_defaults(dev_cfg_t *c);
 esp_err_t dev_cfg_validate(const dev_cfg_t *c);
 
 float dev_cfg_diam_mm(const dev_cfg_t *c);
+
+/* 上行姿态角方向反转：开关为 true 时把对应指针指向的角度取反。
+ * 纯 C 无 IDF 依赖，供 attitude_link 与宿主机单测共用。 */
+void dev_cfg_invert_dir(bool invert_yaw, bool invert_pitch,
+                        float *yaw_deg, float *pitch_deg);
 
 #endif /* DEV_CFG_H */

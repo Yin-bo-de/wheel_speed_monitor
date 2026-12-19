@@ -144,6 +144,8 @@ void app_main(void)
     ESP_ERROR_CHECK(feed_ws_start(&s_cfg));
     /* 姿态采样：开机自动 3 秒校准，期间上行帧 valid=false，车端舵机回中 */
     ESP_ERROR_CHECK(attitude_link_start());
+    /* 恢复 NVS 里持久化的上行方向反转开关 */
+    attitude_link_set_invert(s_cfg.att_invert_yaw, s_cfg.att_invert_pitch);
 
     /* 显示任务：周期刷屏 + 断开判定 */
     if (display_ok &&

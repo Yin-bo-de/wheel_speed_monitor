@@ -26,6 +26,7 @@
 
 #include "app_cfg.h"
 #include "attitude.h"
+#include "dev_cfg.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "feed_ws.h"
@@ -83,6 +84,8 @@ static attitude_source_t s_src;
 static bool s_sensor_ok;
 static SemaphoreHandle_t s_lock;
 static attitude_snapshot_t s_snap;
+static bool s_invert_yaw;
+static bool s_invert_pitch;
 static volatile bool s_calib_req;
 static uint32_t s_next_retry_ms;
 static uint32_t s_last_ok_ms;
@@ -162,6 +165,40 @@ void attitude_link_snapshot(attitude_snapshot_t *out)
 void attitude_link_request_calib(void)
 {
     s_calib_req = true;
+}
+
+void attitude_link_set_invert(bool invert_yaw, bool invert_pitch)
+{
+    if (s_lock == NULL) {
+        s_invert_yaw = invert_yaw;
+        s_invert_pitch = invert_pitch;
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_invert_yaw = invert_yaw;
+    s_invert_pitch = invert_pitch;
+    xSemaphoreGive(s_lock);
+}
+
+void attitude_link_get_invert(bool *invert_yaw, bool *invert_pitch)
+{
+    bool y = false;
+    bool p = false;
+    if (s_lock != NULL) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        y = s_invert_yaw;
+        p = s_invert_pitch;
+        xSemaphoreGive(s_lock);
+    } else {
+        y = s_invert_yaw;
+        p = s_invert_pitch;
+    }
+    if (invert_yaw != NULL) {
+        *invert_yaw = y;
+    }
+    if (invert_pitch != NULL) {
+        *invert_pitch = p;
+    }
 }
 
 static void clear_raw(void)
@@ -423,16 +460,21 @@ static void mag_assist_step(uint32_t t, const reading_t *mpu_r)
     imu_fusion_set_heading(&s_mpu, heading, APP_CFG_ATT_MAG_WEIGHT);
 }
 
-static void send_imu_frame(const attitude_snapshot_t *s)
+static void send_imu_frame(const attitude_snapshot_t *s, bool invert_yaw,
+                           bool invert_pitch)
 {
+    /* 只在局部副本上取反，快照里的原始角给 /api/attitude 与 3D 模型用 */
+    float yaw = s->yaw_deg;
+    float pitch = s->pitch_deg;
+    dev_cfg_invert_dir(invert_yaw, invert_pitch, &yaw, &pitch);
     char json[224];
     int n = snprintf(json, sizeof(json),
                      "{\"type\":\"imu\",\"ver\":%d,\"t\":%lu,"
                      "\"yaw\":%.2f,\"pitch\":%.2f,\"valid\":%s,"
                      "\"calibrating\":%s,\"mag\":[%.1f,%.1f,%.1f]}",
                      TELEM_IMU_CONTRACT_VER,
-                     (unsigned long)now_ms(), (double)s->yaw_deg,
-                     (double)s->pitch_deg, s->valid ? "true" : "false",
+                     (unsigned long)now_ms(), (double)yaw,
+                     (double)pitch, s->valid ? "true" : "false",
                      s->calibrating ? "true" : "false",
                      (double)s->mag[0], (double)s->mag[1], (double)s->mag[2]);
     if (n <= 0 || (size_t)n >= sizeof(json)) {
@@ -640,10 +682,13 @@ static void attitude_tx_task(void *arg)
     for (;;) {
         vTaskDelayUntil(&last, pdMS_TO_TICKS(ATT_TX_PERIOD_MS));
         attitude_snapshot_t s;
+        bool inv_yaw, inv_pitch;
         xSemaphoreTake(s_lock, portMAX_DELAY);
         s = s_snap;
+        inv_yaw = s_invert_yaw;
+        inv_pitch = s_invert_pitch;
         xSemaphoreGive(s_lock);
-        send_imu_frame(&s);
+        send_imu_frame(&s, inv_yaw, inv_pitch);
     }
 }
 
