@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "attitude_link.h"
+#include "bench_log.h"
 #include "cJSON.h"
 #include "dev_cfg_store.h"
 #include "esp_app_desc.h"
@@ -286,8 +287,8 @@ esp_err_t http_portal_start(const dev_cfg_t *cfg)
     s_cfg = *cfg;
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    /* 端点：页面 1 + 配置 2 + OTA 3 + 姿态 2 = 8，扩到 12 留余量 */
-    config.max_uri_handlers = 12;
+    /* 端点：页面 1 + 配置 2 + OTA 3 + 姿态 2 + 日志 4 = 12，扩到 16 留余量 */
+    config.max_uri_handlers = 16;
     /* OTA 上传处理链（esp_ota_write + cJSON 应答）都在 httpd 任务里跑，
      * 默认栈 4096 太紧，车端实践 8192 */
     config.stack_size = 8192;
@@ -319,6 +320,7 @@ esp_err_t http_portal_start(const dev_cfg_t *cfg)
     uri.handler = handle_calibrate;
     ESP_RETURN_ON_ERROR(httpd_register_uri_handler(hd, &uri), TAG, "calib uri");
     ESP_RETURN_ON_ERROR(ota_portal_register(hd), TAG, "ota uris");
+    ESP_RETURN_ON_ERROR(bench_log_start(hd), TAG, "log uris");
 
     /* httpd 就绪 = 新固件可用，确认后 bootloader 不再回滚 */
     ota_portal_mark_valid();

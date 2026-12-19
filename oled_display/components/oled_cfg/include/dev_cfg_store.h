@@ -10,4 +10,7 @@ esp_err_t dev_cfg_store_load(dev_cfg_t *c);
 
 esp_err_t dev_cfg_store_save(const dev_cfg_t *c);
 
+/* 开机序号 +1 并返回（远程日志未对时文件的排序键）；读写失败返回 0 */
+uint32_t dev_cfg_store_next_boot_seq(void);
+
 #endif /* DEV_CFG_STORE_H */

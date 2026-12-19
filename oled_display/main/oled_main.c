@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include "attitude_link.h"
+#include "bench_log.h"
 #include "dev_cfg.h"
 #include "dev_cfg_store.h"
 #include "esp_app_desc.h"
@@ -120,6 +121,13 @@ void app_main(void)
         e = nvs_flash_init();
     }
     ESP_ERROR_CHECK(e);
+    /* 远程日志：挂 LittleFS + 装 vprintf 钩子，越早装越能抓到启动日志；
+     * 存储挂载失败会降级成只留实时视图，不能挡住整机启动 */
+    esp_err_t log_err = bench_log_init();
+    if (log_err != ESP_OK) {
+        ESP_LOGE(TAG, "bench_log_init failed: %s (remote log disabled)",
+                 esp_err_to_name(log_err));
+    }
     ESP_ERROR_CHECK(dev_cfg_store_load(&s_cfg));
     ESP_LOGI(TAG, "cfg: ssid=%s uri=%s diam=%.1fmm disc=%ums",
              s_cfg.wifi_ssid,
