@@ -6,7 +6,7 @@
  *
  * 状态机见 docs/CAMERA_DESIGN.md 4.5.1：默认 on_demand，第一个流请求启动；
  * 预览 tab 不可见后保持 30 秒，切回则取消；流断开或快照消费者离开后 30 秒
- * 宽限；always 常开，off 永不启动。
+ * 宽限；always 常开，off 永不启动。追踪档位（RGB565 原始帧）见 4.5.2。
  */
 #ifndef BENCH_CAM_H
 #define BENCH_CAM_H
@@ -26,6 +26,15 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* 追踪档强制采集分辨率（bench_cam 与 bench_track 共用同源常量）。
+ * 2026-12-18 实验结论：VGA 640×480 RGB565 上游 PLL 只有约 4.9fps，比 QVGA
+ * 320×240 的 7.9fps 慢约 40%、主观更卡；给 VGA RGB565 套 QVGA 同款 raw PLL
+ * （VCO160/SYSCLK16/PCLK8）真机一帧不出（无 FB-OVF，grab 3 次失败进 fail）。
+ * 因此暂固定回 QVGA 追踪档：tracker 自动 ds=2、预览 2×2、原始槽/编码缓冲
+ * 自动缩回，无需改 tracker/NVS。后续为 VGA 找到能出帧的提帧方案时，把宏
+ * 改回 CFG_CAM_RES_VGA 即切回 VGA。 */
+#define TRACK_CAM_RES CFG_CAM_RES_QVGA
 
 typedef enum {
     BENCH_CAM_STREAM_OK = 0,
@@ -93,6 +102,47 @@ void bench_cam_get_status(telem_cam_status_t *out);
 
 /* 流任务启动等待用：state=on 才发送 MJPEG，fail/off 直接回 503。 */
 bench_cam_state_t bench_cam_state(void);
+
+/* ---- 追踪档位（track 任务侧） ---- */
+
+typedef struct {
+    const uint8_t *data;  /* RGB565 原始帧（小端 uint16，r5g6b5）；槽内存归 bench_cam */
+    uint16_t w, h;
+    uint32_t seq;         /* 帧序号，与该帧后续发布的 JPEG 共用 */
+} bench_cam_raw_t;
+
+/* 追踪模式开关（track 任务调用）。true：发布任务改用 RGB565 档位取帧，
+ * 原始帧拷进内部槽并唤醒等待者，自己不再发布 JPEG；false：回到现有 JPEG 档。
+ * 只置标志，任意任务调用都安全；真正的 deinit + 按另一档位 init 由
+ * cam_publish_task 在下一轮循环里完成。 */
+void bench_cam_set_track_mode(bool enable);
+bool bench_cam_track_mode(void);
+
+/* track 任务侧：阻塞等待一帧新的 RGB565 原始帧，wait_ms 超时返回 ESP_ERR_TIMEOUT。
+ * 返回的槽在 bench_cam_raw_release() 之前由调用方独占（只读检测）。
+ * 相机空闲（按需待机）时像快照一样触发启动；追踪模式没开时返回
+ * ESP_ERR_INVALID_STATE。单消费者：release() 不带参数，靠最近一次 acquire 记账。
+ *
+ * 预览编码不在这里做：发布任务填好槽之后自己画框、编码、发布。检测与编码
+ * 分在两个核上并行，预览帧率不再被 track_process 的耗时拖住。 */
+esp_err_t bench_cam_raw_acquire(bench_cam_raw_t *out, uint32_t wait_ms);
+void bench_cam_raw_release(void);
+
+/* track 任务侧：把最新检测结果交给发布任务，编码预览前画进原始帧。
+ * valid=false 时不画（SEARCH/LOST/退出跟随）。坐标是原始帧像素。 */
+void bench_cam_set_track_box(bool valid, float cx, float cy, float w, float h);
+
+/* 最近一次追踪档预览编码耗时（微秒），供 tracker 遥测展示。 */
+uint32_t bench_cam_track_encode_us(void);
+/* 最近一次追踪档原始帧拷贝（换字节序）与预览预缩（build_preview）耗时
+ * （微秒），供 tracker 5 秒诊断日志做窗口平均。 */
+uint32_t bench_cam_track_copy_us(void);
+uint32_t bench_cam_track_scale_us(void);
+/* 当前是否真的处在追踪档（RGB565 已生效），流任务据此决定发送节奏。 */
+bool bench_cam_track_mode_active(void);
+
+/* 两个原始帧槽都被 track 任务占用而丢掉的帧数（诊断用）。 */
+uint32_t bench_cam_raw_drops(void);
 
 #ifdef __cplusplus
 }

@@ -1,10 +1,12 @@
 /* bench_http_server 实现：见头文件注释。 */
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "cJSON.h"
 #include "esp_check.h"
+#include "esp_heap_caps.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_system.h"
@@ -16,7 +18,9 @@
 #include "bench_http_server.h"
 #include "bench_log.h"
 #include "bench_ota.h"
+#include "bench_track.h"
 #include "config_store.h"
+#include "track_ref.h"
 #include "wheel_bench.h"
 #include "wheel_config.h"
 
@@ -299,6 +303,27 @@ static esp_err_t handle_set_cfg(const char *payload)
         }                                                                                 \
     } while (0)
 
+/* 单字节字段：先判值域再截断，否则 256 会被截成 0 蒙混过校验。 */
+#define TRY_U8(field, member)                                                             \
+    do {                                                                                  \
+        if ((j = cJSON_GetObjectItemCaseSensitive(root, field)) != NULL &&                \
+            cJSON_IsNumber(j)) {                                                          \
+            long v_ = (long)j->valuedouble;                                               \
+            if (v_ < 0 || v_ > 255) {                                                     \
+                err_msg = field " out of range";                                          \
+                result = ESP_ERR_INVALID_ARG;                                             \
+                goto done;                                                                \
+            }                                                                             \
+            next.member = (uint8_t)v_;                                                    \
+            if (cfg_params_validate(&next, field) != ESP_OK) {                            \
+                err_msg = field " out of range";                                          \
+                result = ESP_ERR_INVALID_ARG;                                             \
+                goto done;                                                                \
+            }                                                                             \
+            changed = true;                                                               \
+        }                                                                                 \
+    } while (0)
+
     /* 数字数组：全部元素落进 next 后一次性校验（逐元素判边界，见 config_params）。
      * 与 TRY_U32 一样，任一元素不合法即整条命令拒绝。 */
 #define TRY_U32_ARRAY(field, member, count)                                               \
@@ -430,9 +455,22 @@ static esp_err_t handle_set_cfg(const char *payload)
     TRY_U32("cam_fps_cap", cam_fps_cap);
     TRY_U32("overlay_mask", overlay_mask);
 
+    /* ---- v10：物体跟随（云台跟随来源 + 跟踪/控制参数） ---- */
+    TRY_U8("auto_src", auto_src);
+    TRY_F32("track_fov_deg", track_fov_deg);
+    TRY_F32("track_kp", track_kp);
+    TRY_F32("track_kd", track_kd);
+    TRY_F32("track_max_rate", track_max_rate);
+    TRY_F32("track_deadband_px", track_deadband_px);
+    TRY_F32("track_score_thr", track_score_thr);
+    TRY_F32("track_ncc_thr", track_ncc_thr);
+    TRY_F32("track_hist_thr", track_hist_thr);
+    TRY_U8("track_stream_div", track_stream_div);
+
 #undef TRY_U32
 #undef TRY_F32
 #undef TRY_BOOLS
+#undef TRY_U8
 #undef TRY_U32_ARRAY
 
     if (changed) {
@@ -460,6 +498,153 @@ static void handle_reset_counts(void)
         wheel_chan_reset_counts(&s_ctx.units[i].chan);
     }
     xSemaphoreGive(s_ctx.cfg_mutex);
+}
+
+/* track_cmd：start/stop 只改 auto_src 并落 NVS（与 set_cfg 走同一条应用路径，
+ * track 任务下一轮自己读配置切档）；clear 清参考图与缩略图，tracker 回 IDLE。 */
+static void handle_track_cmd(const char *cmd)
+{
+    if (strcmp(cmd, "clear") == 0) {
+        bench_track_ref_clear();
+        return;
+    }
+
+    uint8_t src;
+    if (strcmp(cmd, "start") == 0) {
+        src = CFG_AUTO_SRC_TRACK;
+    } else if (strcmp(cmd, "stop") == 0) {
+        src = CFG_AUTO_SRC_IMU;
+    } else {
+        ESP_LOGW(TAG, "track_cmd unknown cmd: %s", cmd);
+        return;
+    }
+
+    xSemaphoreTake(s_ctx.cfg_mutex, portMAX_DELAY);
+    cfg_params_t next = *s_ctx.cfg;
+    next.auto_src = src;
+    if (cfg_params_validate(&next, "auto_src") == ESP_OK) {
+        *s_ctx.cfg = next;
+        config_store_save(s_ctx.cfg);
+    }
+    xSemaphoreGive(s_ctx.cfg_mutex);
+    ESP_LOGI(TAG, "track_cmd %s -> auto_src=%u", cmd, (unsigned)src);
+}
+
+/* ---- 参考图上传 / 缩略图 ---- */
+
+/* 两种结局都是 HTTP 200：页面只看 ok 字段，报错文本随 err 带回去。 */
+static esp_err_t track_ref_reply(httpd_req_t *req, bool ok, const char *err,
+                                 uint16_t w, uint16_t h, float distinct)
+{
+    char buf[160];
+    int n;
+    if (ok) {
+        n = snprintf(buf, sizeof(buf), "{\"ok\":true,\"w\":%u,\"h\":%u,\"distinct\":%.3f}",
+                     (unsigned)w, (unsigned)h, (double)distinct);
+    } else {
+        n = snprintf(buf, sizeof(buf), "{\"ok\":false,\"err\":\"%s\"}",
+                     err != NULL ? err : "rejected");
+    }
+    if (n < 0) {
+        n = 0;
+    }
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_status(req, "200 OK");
+    return httpd_resp_send(req, buf, (size_t)n);
+}
+
+/* POST /api/track/ref?w=<W>&h=<H>：body 是 W*H*2 字节 RGB565 小端原始像素。 */
+static esp_err_t handle_track_ref_post(httpd_req_t *req)
+{
+    char qry[64];
+    char val[16];
+    if (httpd_req_get_url_query_str(req, qry, sizeof(qry)) != ESP_OK ||
+        httpd_query_key_value(qry, "w", val, sizeof(val)) != ESP_OK) {
+        return track_ref_reply(req, false, "w/h required", 0, 0, 0.0f);
+    }
+    long wl = strtol(val, NULL, 10);
+    if (httpd_query_key_value(qry, "h", val, sizeof(val)) != ESP_OK) {
+        return track_ref_reply(req, false, "w/h required", 0, 0, 0.0f);
+    }
+    long hl = strtol(val, NULL, 10);
+
+    if (wl < TRACK_REF_MIN_W || wl > TRACK_REF_MAX_W ||
+        hl < TRACK_REF_MIN_H || hl > TRACK_REF_MAX_H) {
+        return track_ref_reply(req, false, "size out of range", 0, 0, 0.0f);
+    }
+    uint16_t w = (uint16_t)wl;
+    uint16_t h = (uint16_t)hl;
+    size_t need = (size_t)w * (size_t)h * 2u; /* 上限 96*96*2 = 18432 */
+    if ((size_t)req->content_len != need) {
+        return track_ref_reply(req, false, "body size mismatch", 0, 0, 0.0f);
+    }
+
+    uint8_t *px = heap_caps_malloc(need, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (px == NULL) {
+        return track_ref_reply(req, false, "no memory", 0, 0, 0.0f);
+    }
+
+    size_t got = 0;
+    int timeouts = 0;
+    const char *fail = NULL;
+    while (got < need) {
+        int r = httpd_req_recv(req, (char *)px + got, need - got);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) {
+            if (++timeouts > 5) {
+                fail = "receive timeout";
+                break;
+            }
+            continue;
+        }
+        if (r <= 0) {
+            fail = "receive failed";
+            break;
+        }
+        timeouts = 0;
+        got += (size_t)r;
+    }
+    if (fail == NULL && got != need) {
+        fail = "incomplete upload";
+    }
+    if (fail != NULL) {
+        heap_caps_free(px);
+        return track_ref_reply(req, false, fail, 0, 0, 0.0f);
+    }
+
+    track_ref_t ref;
+    esp_err_t e = track_ref_build(px, w, h, &ref);
+    if (e != ESP_OK) {
+        heap_caps_free(px);
+        return track_ref_reply(req, false, "bad image", 0, 0, 0.0f);
+    }
+    if (ref.distinct < TRACK_REF_MIN_DISTINCT) {
+        heap_caps_free(px);
+        ESP_LOGW(TAG, "参考图判别力不足 %.2f", (double)ref.distinct);
+        return track_ref_reply(req, false, "distinct too low", w, h, ref.distinct);
+    }
+
+    /* 缩略图与 ctx 落地都交给 bench_track：ctx 归 track 任务所有，
+     * 跨任务直接调 track_set_ref 会和正在跑的 track_process 抢同一块状态。 */
+    e = bench_track_ref_commit(px, w, h, &ref);
+    heap_caps_free(px);
+    if (e != ESP_OK) {
+        return track_ref_reply(req, false, "store failed", 0, 0, 0.0f);
+    }
+    return track_ref_reply(req, true, NULL, w, h, ref.distinct);
+}
+
+/* GET /api/track/ref.jpg：设备上的参考图缩略图；没有参考图回 404。 */
+static esp_err_t handle_track_ref_jpg(httpd_req_t *req)
+{
+    const uint8_t *jpg = NULL;
+    size_t len = 0;
+    if (!bench_track_ref_jpeg(&jpg, &len) || jpg == NULL || len == 0) {
+        return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "no reference");
+    }
+    httpd_resp_set_type(req, "image/jpeg");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, (const char *)jpg, len);
 }
 
 /* WS 处理（is_websocket=true 注册）：握手后每次收帧调用。
@@ -535,6 +720,11 @@ static esp_err_t ws_handler(httpd_req_t *req)
             }
         } else if (strcmp(jtype->valuestring, "get_cfg") == 0) {
             /* cfg 由遥测帧携带，无需专门回包 */
+        } else if (strcmp(jtype->valuestring, "track_cmd") == 0) {
+            cJSON *jcmd = cJSON_GetObjectItemCaseSensitive(root, "cmd");
+            if (jcmd != NULL && jcmd->valuestring != NULL) {
+                handle_track_cmd(jcmd->valuestring);
+            }
         }
     }
     cJSON_Delete(root);
@@ -606,7 +796,7 @@ esp_err_t bench_http_server_start(const bench_server_ctx_t *ctx)
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = WHEEL_HTTPD_STACK;
     cfg.core_id = WHEEL_HTTPD_CORE;
-    /* 默认只有 8 个 URI 槽位：页面 4 + 相机 2 + OTA 3 + 日志 3 = 12，
+    /* 默认只有 8 个 URI 槽位：页面 4 + 相机 2 + OTA 3 + 日志 3 + 跟踪 2 = 14，
      * 扩到 16 留余量（CLAUDE.md：注册失败会启动即 abort）。 */
     cfg.max_uri_handlers = 16;
     /* 4 个 WS + 1 个 MJPEG + 页面/快照/临时连接；默认 7 在满员时会把
@@ -651,6 +841,17 @@ esp_err_t bench_http_server_start(const bench_server_ctx_t *ctx)
 
     /* 日志端点：live/list/file（bench_log 钩子在 app_main 里已装好）。 */
     ESP_RETURN_ON_ERROR(bench_log_start(hd), TAG, "log endpoints");
+
+    /* 物体跟随端点：参考图上传（POST）与设备上的缩略图（GET）。 */
+    uri.uri = "/api/track/ref";
+    uri.method = HTTP_POST;
+    uri.handler = handle_track_ref_post;
+    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(hd, &uri), TAG, "track ref endpoint");
+
+    uri.uri = "/api/track/ref.jpg";
+    uri.method = HTTP_GET;
+    uri.handler = handle_track_ref_jpg;
+    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(hd, &uri), TAG, "track thumb endpoint");
 
     ESP_LOGI(TAG, "httpd up; page http://%s/", WHEEL_AP_IP);
     return ESP_OK;

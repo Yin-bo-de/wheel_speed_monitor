@@ -28,6 +28,7 @@ typedef enum {
     TELEM_TYPE_SERVO = 1,        /* 差速舵机状态（策略阶段 + 指令 vs 到达） */
     TELEM_TYPE_RC = 2,           /* 遥控三路通道 + 每轴目标来源 */
     TELEM_TYPE_SERVO_AUTO = 3,   /* 自控舵机两路（中立位/反转 + 指令 vs 到达） */
+    TELEM_TYPE_TRACK = 4,        /* 物体跟随：跟踪器状态 + 云台目标角 + 配置回显 */
     TELEM_TYPE_MOCK_BASE = 100,  /* 宿主机测试用，固件构建不出现 */
     TELEM_TYPE_COUNT,            /* 非哨兵：不在前端渲染，只占位 */
 } telem_type_t;
@@ -44,7 +45,8 @@ typedef struct {
     bool streaming;         /* 当前是否有 MJPEG 流 */
     uint8_t clients;        /* 流客户端数（单流限制下只可能是 0/1） */
     uint32_t stop_in_s;     /* 距离停采集还剩几秒，0 = 没有计时 */
-    const char *res;        /* qvga / vga / svga */
+    const char *res;        /* 实际生效的分辨率 qvga / vga / svga（追踪档会被盖成追踪档分辨率 VGA 640×480） */
+    const char *res_cfg;    /* 用户配置的分辨率；与 res 不同说明正在被物体跟随覆盖 */
     uint8_t quality;        /* 用户配置的 JPEG quality 4..63 */
     uint8_t quality_eff;    /* 驱动确认写入传感器的 quality，可能高于配置值 */
     uint8_t fps_cap;        /* 实际使用的上限：min(用户配置, 实测基准) */

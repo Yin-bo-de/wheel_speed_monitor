@@ -4,6 +4,7 @@
 
 #include "camera_drv.h"
 #include "esp_camera.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_rom_sys.h"
 #include "sensor.h"
@@ -41,6 +42,14 @@ static const char *TAG = "camera_drv";
  * multiplier=180、pre_div=2，VCO 高达 1.8GHz，超出 OV5640 500–1000MHz
  * 规格，实际帧率只有 11fps。下面的参数把 VCO 压回规格内并抬高 PCLK。 */
 #define CAM_OV5640_S3_PLL_FIX 1
+/* RGB565 档不做 PLL 修复，保持 esp_camera_init 写下的上游默认 PLL
+ * （VCO 160MHz / SYSCLK 16MHz / PCLK 8MHz）。实测这套修复参数只对 JPEG 档
+ * 成立：叠加后（VCO 606 / SYSCLK 30 / PCLK 10.11）RGB565 一帧都出不来，
+ * 且 cam_hal 全程无 FB-OVF / FB-SIZE / EV-*-OVF，说明传感器根本没往 DMA
+ * 送数据；跳过叠加后同一块板子立刻正常出帧（实测 8fps）。
+ * 帧率低于 JPEG 档的 15fps 是上游 PLL 的固有上限，要提帧率得另找一组
+ * RGB565 能吃住的参数，不能直接复用 JPEG 档这组。 */
+#define CAM_OV5640_RAW_SKIP_PLL_FIX 1
 /* VGA 40fps 档：hx 的高帧率模式，VCO 810MHz。帧长 25ms 仍跨两个 50Hz
  * 周期，anti-banding 可以保留。先验证 30fps 档稳定后再打开。 */
 #define CAM_OV5640_VGA_HIGH_FPS 0
@@ -63,6 +72,8 @@ static void camera_xclk_disable(void)
 
 static bool s_inited;
 static char s_sensor_name[16] = "unknown";
+/* init 时选定的像素格式；grab 只接受它，别的格式说明驱动状态被打乱。 */
+static pixformat_t s_pixfmt = PIXFORMAT_JPEG;
 
 /* 帧率控制只改传感器自己的时序寄存器：
  *   OV2640：CLKRC(传感器 bank 0x11) 的分频
@@ -129,6 +140,11 @@ size_t camera_drv_max_jpeg(uint32_t res)
     default:
         return 32 * 1024;
     }
+}
+
+size_t camera_drv_max_raw(uint32_t res)
+{
+    return (size_t)camera_drv_width(res) * (size_t)camera_drv_height(res) * 2u;
 }
 
 uint16_t camera_drv_width(uint32_t res)
@@ -220,6 +236,10 @@ esp_err_t camera_drv_init(const camera_drv_cfg_t *cfg)
     if (cfg->res > CAMERA_DRV_RES_SVGA) {
         return ESP_ERR_INVALID_ARG;
     }
+    if (cfg->pixfmt > CAMERA_DRV_PIXFMT_RGB565) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    bool raw_mode = (cfg->pixfmt == CAMERA_DRV_PIXFMT_RGB565);
 
     /* 重 init 走同一条路：先拆掉旧实例，避免 esp_camera_init 报已初始化。 */
     if (s_inited) {
@@ -247,7 +267,7 @@ esp_err_t camera_drv_init(const camera_drv_cfg_t *cfg)
     config.xclk_freq_hz = CAM_XCLK_HZ;
     config.ledc_timer = LEDC_TIMER_0;
     config.ledc_channel = LEDC_CHANNEL_0;
-    config.pixel_format = PIXFORMAT_JPEG;
+    config.pixel_format = raw_mode ? PIXFORMAT_RGB565 : PIXFORMAT_JPEG;
     config.frame_size = res_to_framesize(cfg->res);
     config.jpeg_quality = (int)cfg->quality;
     /* 两个槽：CAMERA_GRAB_LATEST 下完成队列长度 = fb_count - 1 = 1，
@@ -255,13 +275,22 @@ esp_err_t camera_drv_init(const camera_drv_cfg_t *cfg)
     config.fb_count = 2;
     config.fb_location = CAMERA_FB_IN_PSRAM;
     config.grab_mode = CAMERA_GRAB_LATEST;
-    config.jpeg_buffer_size = camera_drv_max_jpeg(cfg->res);
+    /* RGB565 的帧缓冲就是 w*h*2，没有 JPEG 码流的长度问题，不给这个值。 */
+    config.jpeg_buffer_size = raw_mode ? 0 : camera_drv_max_jpeg(cfg->res);
 
     esp_err_t e = esp_camera_init(&config);
     if (e != ESP_OK) {
         /* 初始化可能已经打开过 XCLK，失败返回前也要收尾。 */
         camera_xclk_disable();
-        ESP_LOGE(TAG, "esp_camera_init failed: %d（检查 PSRAM 与排线）", e);
+        /* 失败多半是 DMA 连续块/内部堆不够，把余量一起打出来方便定位。 */
+        ESP_LOGE(TAG,
+                 "esp_camera_init failed: %d（检查 PSRAM 与排线）"
+                 " internal free=%u largest=%u, dma free=%u largest=%u",
+                 e,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
         return e;
     }
 
@@ -286,7 +315,12 @@ esp_err_t camera_drv_init(const camera_drv_cfg_t *cfg)
     s_banding_hts = 0;
     s_banding_dirty = false;
     s_theory_fps = 0;
-    if (CAM_OV5640_S3_PLL_FIX && sensor->id.PID == OV5640_PID &&
+    /* RGB565 档保留 esp_camera_init 写下的上游 PLL，不重写（见宏注释）。 */
+    bool skip_pll_fix = raw_mode && CAM_OV5640_RAW_SKIP_PLL_FIX;
+    if (skip_pll_fix) {
+        ESP_LOGI(TAG, "raw mode: keep upstream PLL (VCO 160MHz / PCLK 8MHz)");
+    }
+    if (CAM_OV5640_S3_PLL_FIX && !skip_pll_fix && sensor->id.PID == OV5640_PID &&
         sensor->xclk_freq_hz == 20000000) {
 #if CAM_OV5640_VGA_HIGH_FPS
         bool high_fps = (cfg->res == CAMERA_DRV_RES_VGA);
@@ -369,16 +403,24 @@ esp_err_t camera_drv_init(const camera_drv_cfg_t *cfg)
     }
 
     snprintf(s_sensor_name, sizeof(s_sensor_name), "%s", pid_to_name(sensor->id.PID));
-    ESP_LOGI(TAG, "sensor %s PID=0x%04x, %ux%u, q=%lu, jpeg_buf=%u B, fps_ctrl=%d",
-             s_sensor_name, (unsigned)sensor->id.PID,
-             (unsigned)camera_drv_width(cfg->res), (unsigned)camera_drv_height(cfg->res),
-             (unsigned long)cfg->quality, (unsigned)camera_drv_max_jpeg(cfg->res),
-             s_fps_supported);
+    if (raw_mode) {
+        ESP_LOGI(TAG, "sensor %s PID=0x%04x, %ux%u, RGB565 raw=%u B, fps_ctrl=%d",
+                 s_sensor_name, (unsigned)sensor->id.PID,
+                 (unsigned)camera_drv_width(cfg->res), (unsigned)camera_drv_height(cfg->res),
+                 (unsigned)camera_drv_max_raw(cfg->res), s_fps_supported);
+    } else {
+        ESP_LOGI(TAG, "sensor %s PID=0x%04x, %ux%u, q=%lu, jpeg_buf=%u B, fps_ctrl=%d",
+                 s_sensor_name, (unsigned)sensor->id.PID,
+                 (unsigned)camera_drv_width(cfg->res), (unsigned)camera_drv_height(cfg->res),
+                 (unsigned long)cfg->quality, (unsigned)camera_drv_max_jpeg(cfg->res),
+                 s_fps_supported);
+    }
 
     /* 装车方向按 Freenove 例程先上下翻。若仍倒 180°，首版只在页面上做
      * CSS 翻转，不改这里——快照下载的原始 JPEG 保持相机方向。 */
     (void)sensor->set_vflip(sensor, 1);
 
+    s_pixfmt = config.pixel_format;
     s_cur_quality = cfg->quality;
     s_inited = true;
     return ESP_OK;
@@ -400,6 +442,7 @@ esp_err_t camera_drv_deinit(void)
     s_base_clkrc = s_cur_clkrc = 0;
     s_base_vts = s_cur_vts = 0;
     s_cur_quality = 0;
+    s_pixfmt = PIXFORMAT_JPEG;
     s_banding_sysclk_hz = 0;
     s_banding_hts = 0;
     s_banding_dirty = false;
@@ -659,10 +702,18 @@ esp_err_t camera_drv_reset_fps(void)
 }
 
 /* 网络自适应画质用：只改 JPEG 量化表，不重启相机、不动 DMA。
- * quality 数值越大压缩越强、帧越小；调用方负责把它限制在配置范围内。 */
+ * quality 数值越大压缩越强、帧越小；调用方负责把它限制在配置范围内。
+ * RGB565 档位下传感器不出 JPEG（画面由上层软件编码），写寄存器没有意义，
+ * 直接当成功返回，免得调用方把它当成失败去重试。 */
 esp_err_t camera_drv_set_quality(uint32_t quality)
 {
-    if (!s_inited || s_sensor == NULL || s_sensor->set_quality == NULL) {
+    if (!s_inited || s_sensor == NULL) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    if (s_pixfmt != PIXFORMAT_JPEG) {
+        return ESP_OK;
+    }
+    if (s_sensor->set_quality == NULL) {
         return ESP_ERR_NOT_SUPPORTED;
     }
     if (quality < 4 || quality > 63) {
@@ -693,9 +744,8 @@ esp_err_t camera_drv_grab(camera_drv_frame_t *out)
     if (fb == NULL) {
         return ESP_ERR_TIMEOUT;
     }
-    if (fb->format != PIXFORMAT_JPEG) {
-        /* 配置写死 JPEG；真拿到别的格式说明驱动状态被打乱，别把原始像素当
-         * JPEG 发给浏览器。 */
+    if (fb->format != s_pixfmt) {
+        /* 真拿到别的格式说明驱动状态被打乱，别把原始像素当 JPEG 发给浏览器。 */
         esp_camera_fb_return(fb);
         return ESP_ERR_INVALID_RESPONSE;
     }

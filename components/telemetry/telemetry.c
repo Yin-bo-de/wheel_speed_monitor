@@ -30,6 +30,7 @@ typedef struct {
     uint8_t clients;
     uint32_t stop_in_s;
     char res[8];
+    char res_cfg[8];
     uint8_t quality;
     uint8_t quality_eff;
     uint8_t fps_cap;
@@ -125,13 +126,14 @@ esp_err_t telem_render_frame(char *buf, size_t len, size_t *used,
 
     TELEM_SNPRINTF("\"cam\":{\"policy\":\"%s\",\"state\":\"%s\",\"preview\":\"%s\","
                    "\"streaming\":%s,\"clients\":%u,\"stop_in_s\":%lu,"
-                   "\"res\":\"%s\",\"quality\":%u,\"quality_eff\":%u,\"fps_cap\":%u,"
+                   "\"res\":\"%s\",\"res_cfg\":\"%s\",\"quality\":%u,\"quality_eff\":%u,"
+                   "\"fps_cap\":%u,"
                    "\"fps_user_cap\":%u,\"fps_eff\":%u,\"overlay\":%lu,"
                    "\"fps\":%.1f,\"bytes\":%lu}},",
                    g_cam.policy, g_cam.state,
                    g_cam.preview_active ? "active" : "inactive",
                    g_cam.streaming ? "true" : "false", (unsigned)g_cam.clients,
-                   (unsigned long)g_cam.stop_in_s, g_cam.res,
+                   (unsigned long)g_cam.stop_in_s, g_cam.res, g_cam.res_cfg,
                    (unsigned)g_cam.quality, (unsigned)g_cam.quality_eff,
                    (unsigned)g_cam.fps_cap,
                    (unsigned)g_cam.fps_user_cap, (unsigned)g_cam.fps_eff,
@@ -211,6 +213,7 @@ void telem_set_cam_status(const telem_cam_status_t *status)
     g_cam.clients = status->clients;
     g_cam.stop_in_s = status->stop_in_s;
     copy_str(g_cam.res, sizeof(g_cam.res), status->res);
+    copy_str(g_cam.res_cfg, sizeof(g_cam.res_cfg), status->res_cfg);
     g_cam.quality = status->quality;
     g_cam.quality_eff = status->quality_eff;
     g_cam.fps_cap = status->fps_cap;

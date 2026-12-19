@@ -411,7 +411,7 @@ static void test_unpack_rejects_bad_len_and_version(void)
 
     blob[0] = 0;
     TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_VERSION, cfg_params_unpack(blob, sizeof(blob), &cfg));
-    blob[0] = 10; /* 比当前版本（v9）更新 → 认不出来，拒绝 */
+    blob[0] = CFG_PARAMS_BLOB_VERSION + 1; /* 比当前版本更新 → 认不出来，拒绝 */
     TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_VERSION, cfg_params_unpack(blob, sizeof(blob), &cfg));
 
     /* v1 版本号但只有 31 字节：残缺，拒绝 */
@@ -454,6 +454,11 @@ static void test_unpack_rejects_bad_len_and_version(void)
     blob[0] = 8;
     TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, cfg_params_unpack(blob, 127, &cfg));
     TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_unpack(blob, 128, &cfg));
+
+    /* v9：135 字节残缺拒绝，136 字节照收（物体跟随字段随后取默认） */
+    blob[0] = 9;
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, cfg_params_unpack(blob, 135, &cfg));
+    TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_unpack(blob, 136, &cfg));
 
     TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, cfg_params_unpack(NULL, sizeof(blob), &cfg));
     TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, cfg_params_unpack(blob, sizeof(blob), NULL));
@@ -1030,6 +1035,218 @@ static void test_v8_blob_migrates_to_auto_defaults(void)
     }
 }
 
+/* 31. 物体跟随默认值：云台仍跟 IMU（升级后行为不变），其余取前端表单初值 */
+static void test_track_defaults(void)
+{
+    cfg_params_t cfg;
+    cfg_params_default(&cfg);
+    TEST_ASSERT_EQUAL_INT(CFG_AUTO_SRC_IMU, cfg.auto_src);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 65.0f, cfg.track_fov_deg);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 2.0f, cfg.track_kp);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.1f, cfg.track_kd);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 60.0f, cfg.track_max_rate);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 6.0f, cfg.track_deadband_px);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.35f, cfg.track_score_thr);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.55f, cfg.track_ncc_thr);
+    TEST_ASSERT_EQUAL_INT(1, cfg.track_stream_div);
+}
+
+/* 32. 物体跟随字段边界：与前端表单 min/max 一一对应 */
+static void test_track_bounds(void)
+{
+    cfg_params_t cfg;
+    cfg_params_default(&cfg);
+
+    for (uint8_t s = CFG_AUTO_SRC_IMU; s <= CFG_AUTO_SRC_OFF; s++) {
+        cfg.auto_src = s;
+        TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_validate(&cfg, "auto_src"));
+    }
+    cfg.auto_src = CFG_AUTO_SRC_OFF + 1;
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, cfg_params_validate(&cfg, "auto_src"));
+
+    cfg.track_fov_deg = 30.0f;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_validate(&cfg, "track_fov_deg"));
+    cfg.track_fov_deg = 120.0f;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_validate(&cfg, "track_fov_deg"));
+    cfg.track_fov_deg = 29.9f;
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, cfg_params_validate(&cfg, "track_fov_deg"));
+    cfg.track_fov_deg = 120.1f;
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, cfg_params_validate(&cfg, "track_fov_deg"));
+
+    cfg.track_kp = 0.0f;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_validate(&cfg, "track_kp"));
+    cfg.track_kp = 10.0f;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_validate(&cfg, "track_kp"));
+    cfg.track_kp = 10.1f;
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, cfg_params_validate(&cfg, "track_kp"));
+
+    cfg.track_kd = 0.0f;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_validate(&cfg, "track_kd"));
+    cfg.track_kd = 2.0f;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_validate(&cfg, "track_kd"));
+    cfg.track_kd = 2.01f;
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, cfg_params_validate(&cfg, "track_kd"));
+
+    cfg.track_max_rate = 5.0f;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_validate(&cfg, "track_max_rate"));
+    cfg.track_max_rate = 180.0f;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_validate(&cfg, "track_max_rate"));
+    cfg.track_max_rate = 4.9f;
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, cfg_params_validate(&cfg, "track_max_rate"));
+    cfg.track_max_rate = 180.1f;
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, cfg_params_validate(&cfg, "track_max_rate"));
+
+    cfg.track_deadband_px = 0.0f;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_validate(&cfg, "track_deadband_px"));
+    cfg.track_deadband_px = 40.0f;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_validate(&cfg, "track_deadband_px"));
+    cfg.track_deadband_px = 40.5f;
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, cfg_params_validate(&cfg, "track_deadband_px"));
+
+    cfg.track_score_thr = 0.1f;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_validate(&cfg, "track_score_thr"));
+    cfg.track_score_thr = 0.9f;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_validate(&cfg, "track_score_thr"));
+    cfg.track_score_thr = 0.09f;
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, cfg_params_validate(&cfg, "track_score_thr"));
+    cfg.track_score_thr = 0.91f;
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, cfg_params_validate(&cfg, "track_score_thr"));
+
+    cfg.track_ncc_thr = 0.1f;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_validate(&cfg, "track_ncc_thr"));
+    cfg.track_ncc_thr = 0.95f;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_validate(&cfg, "track_ncc_thr"));
+    cfg.track_ncc_thr = 0.09f;
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, cfg_params_validate(&cfg, "track_ncc_thr"));
+    cfg.track_ncc_thr = 0.96f;
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, cfg_params_validate(&cfg, "track_ncc_thr"));
+
+    /* 直方图门限下限比前两个低（0.05），现场要往低压才锁得上 */
+    cfg.track_hist_thr = CFG_TRACK_HIST_THR_MIN;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_validate(&cfg, "track_hist_thr"));
+    cfg.track_hist_thr = CFG_TRACK_HIST_THR_MAX;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_validate(&cfg, "track_hist_thr"));
+    cfg.track_hist_thr = CFG_TRACK_HIST_THR_MIN - 0.01f;
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, cfg_params_validate(&cfg, "track_hist_thr"));
+    cfg.track_hist_thr = CFG_TRACK_HIST_THR_MAX + 0.01f;
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, cfg_params_validate(&cfg, "track_hist_thr"));
+
+    cfg.track_stream_div = CFG_TRACK_STREAM_DIV_MIN;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_validate(&cfg, "track_stream_div"));
+    cfg.track_stream_div = CFG_TRACK_STREAM_DIV_MAX;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_validate(&cfg, "track_stream_div"));
+    cfg.track_stream_div = 0;
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, cfg_params_validate(&cfg, "track_stream_div"));
+    cfg.track_stream_div = CFG_TRACK_STREAM_DIV_MAX + 1;
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, cfg_params_validate(&cfg, "track_stream_div"));
+}
+
+/* 33. v10 往返：物体跟随九字段全量保真，前面各段不串位 */
+static void test_pack_unpack_v10_roundtrip(void)
+{
+    cfg_params_t a, b;
+    cfg_params_default(&a);
+    a.auto_src = CFG_AUTO_SRC_TRACK;
+    a.track_fov_deg = 88.5f;
+    a.track_kp = 3.25f;
+    a.track_kd = 0.45f;
+    a.track_max_rate = 120.0f;
+    a.track_deadband_px = 12.0f;
+    a.track_score_thr = 0.42f;
+    a.track_ncc_thr = 0.71f;
+    a.track_hist_thr = 0.23f;
+    a.track_stream_div = 5;
+    a.servo_auto_neutral_us[1] = 1620;
+    a.gear_ratio[2] = 1.5f;
+
+    uint8_t blob[CFG_PARAMS_BLOB_SIZE];
+    TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_pack(&a, blob, sizeof(blob)));
+    TEST_ASSERT_EQUAL_INT(CFG_PARAMS_BLOB_VERSION, blob[0]);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_unpack(blob, sizeof(blob), &b));
+
+    TEST_ASSERT_EQUAL_INT(a.auto_src, b.auto_src);
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, a.track_fov_deg, b.track_fov_deg);
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, a.track_kp, b.track_kp);
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, a.track_kd, b.track_kd);
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, a.track_max_rate, b.track_max_rate);
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, a.track_deadband_px, b.track_deadband_px);
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, a.track_score_thr, b.track_score_thr);
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, a.track_ncc_thr, b.track_ncc_thr);
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, a.track_hist_thr, b.track_hist_thr);
+    TEST_ASSERT_EQUAL_INT(a.track_stream_div, b.track_stream_div);
+    /* 旧段跟着一起保真：新段没有挤掉旧段的偏移 */
+    TEST_ASSERT_EQUAL_INT(1620, b.servo_auto_neutral_us[1]);
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, 1.5f, b.gear_ratio[2]);
+}
+
+/* 34. v10 blob 迁移：物体跟随旧字段原样解出，直方图门限取默认 */
+static void test_v10_blob_migrates_to_hist_default(void)
+{
+    cfg_params_t v10;
+    cfg_params_default(&v10);
+    v10.auto_src = CFG_AUTO_SRC_TRACK;
+    v10.track_ncc_thr = 0.66f;
+    v10.track_stream_div = 4;
+
+    /* v11 只在 v10 尾部追加字段，前 168 字节布局不变：按 v11 打包后截断到
+     * v10 长度并改回首字节版本号，就是旧固件写下的 v10 字节流。 */
+    uint8_t full[CFG_PARAMS_BLOB_SIZE];
+    TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_pack(&v10, full, sizeof(full)));
+    uint8_t blob[CFG_PARAMS_BLOB_SIZE_V10];
+    memcpy(blob, full, CFG_PARAMS_BLOB_SIZE_V10);
+    blob[0] = CFG_PARAMS_BLOB_VERSION_10;
+
+    cfg_params_t cfg;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_unpack(blob, sizeof(blob), &cfg));
+
+    TEST_ASSERT_EQUAL_INT(CFG_AUTO_SRC_TRACK, cfg.auto_src);
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.66f, cfg.track_ncc_thr);
+    TEST_ASSERT_EQUAL_INT(4, cfg.track_stream_div);
+
+    cfg_params_t def;
+    cfg_params_default(&def);
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, def.track_hist_thr, cfg.track_hist_thr);
+}
+
+/* 34. v9 blob 迁移：旧字段原样解出，物体跟随取默认（云台仍跟 IMU，不改上电行为） */
+static void test_v9_blob_migrates_to_track_defaults(void)
+{
+    cfg_params_t v9;
+    cfg_params_default(&v9);
+    v9.servo_auto_sim = true;
+    v9.servo_auto_neutral_us[0] = 1430;
+    v9.cam_quality = 7;
+
+    /* v10 只在 v9 尾部追加字段，前 136 字节布局不变：按 v10 打包后截断到 v9 长度
+     * 并改回首字节版本号，就是旧固件写下的 v9 字节流（pack 本身拒绝短缓冲，
+     * 不能直接往 136B 里打包，否则 v10 段会越界写）。 */
+    uint8_t full[CFG_PARAMS_BLOB_SIZE];
+    TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_pack(&v9, full, sizeof(full)));
+    uint8_t blob[CFG_PARAMS_BLOB_SIZE_V9];
+    memcpy(blob, full, CFG_PARAMS_BLOB_SIZE_V9);
+    blob[0] = CFG_PARAMS_BLOB_VERSION_9;
+
+    cfg_params_t cfg;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, cfg_params_unpack(blob, sizeof(blob), &cfg));
+
+    TEST_ASSERT_TRUE(cfg.servo_auto_sim);
+    TEST_ASSERT_EQUAL_INT(1430, cfg.servo_auto_neutral_us[0]);
+    TEST_ASSERT_EQUAL_INT(7, cfg.cam_quality);
+
+    cfg_params_t def;
+    cfg_params_default(&def);
+    TEST_ASSERT_EQUAL_INT(def.auto_src, cfg.auto_src);
+    TEST_ASSERT_EQUAL_INT(CFG_AUTO_SRC_IMU, cfg.auto_src);
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, def.track_fov_deg, cfg.track_fov_deg);
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, def.track_kp, cfg.track_kp);
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, def.track_kd, cfg.track_kd);
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, def.track_max_rate, cfg.track_max_rate);
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, def.track_deadband_px, cfg.track_deadband_px);
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, def.track_score_thr, cfg.track_score_thr);
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, def.track_ncc_thr, cfg.track_ncc_thr);
+    TEST_ASSERT_EQUAL_INT(def.track_stream_div, cfg.track_stream_div);
+}
+
 NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_defaults, "test_defaults", __LINE__);
     UnityDefaultTestRun(test_bounds, "test_bounds", __LINE__);
@@ -1061,4 +1278,9 @@ NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_pack_unpack_v9_roundtrip, "test_pack_unpack_v9_roundtrip", __LINE__);
     UnityDefaultTestRun(test_v8_blob_migrates_to_auto_defaults, "test_v8_blob_migrates_to_auto_defaults", __LINE__);
     UnityDefaultTestRun(test_pack_guards, "test_pack_guards", __LINE__);
+    UnityDefaultTestRun(test_track_defaults, "test_track_defaults", __LINE__);
+    UnityDefaultTestRun(test_track_bounds, "test_track_bounds", __LINE__);
+    UnityDefaultTestRun(test_pack_unpack_v10_roundtrip, "test_pack_unpack_v10_roundtrip", __LINE__);
+    UnityDefaultTestRun(test_v10_blob_migrates_to_hist_default, "test_v10_blob_migrates_to_hist_default", __LINE__);
+    UnityDefaultTestRun(test_v9_blob_migrates_to_track_defaults, "test_v9_blob_migrates_to_track_defaults", __LINE__);
 )

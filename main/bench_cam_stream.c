@@ -26,6 +26,11 @@ static const char *TAG = "camstream";
 #define CAM_PART_HDR_CAP 128
 /* 边界串故意长一点：JPEG 里偶尔出现 "frame" 这种短串不至于被误判成边界。 */
 #define CAM_BOUNDARY "wheelcamframe"
+/* 追踪档的发送上限：预览帧由发布任务按采集节奏产出，发送侧不再按 cam_rate
+ * 的网络自适应降速。那套节奏按传感器直出 JPEG 标定，追踪档的软件编码帧更大，
+ * 容易被误判成网络拥塞，把预览压到每秒一两帧。网络真慢时
+ * httpd_resp_send_chunk 会自然阻塞，发布侧只保留最新帧。 */
+#define CAM_TRACK_SEND_FPS 25
 
 static QueueHandle_t s_req_q;
 static bool s_started;
@@ -154,9 +159,13 @@ static void cam_stream_task(void *arg)
 
         telem_cam_status_t st;
         bench_cam_get_status(&st);
-        /* 发送节奏跟随实际生效帧率；它由网络控制器下调，可能低于用户配置。 */
-        uint32_t fps_send = st.fps_eff != 0 ? st.fps_eff
-                          : (st.fps_cap != 0 ? st.fps_cap : 15);
+        /* 发送节奏跟随实际生效帧率；它由网络控制器下调，可能低于用户配置。
+         * 追踪档不走 cam_rate：预览由发布任务按采集节奏产出，网络压力交给
+         * TCP 自然背压。 */
+        bool track_mode = bench_cam_track_mode_active();
+        uint32_t fps_send = track_mode ? CAM_TRACK_SEND_FPS
+                          : (st.fps_eff != 0 ? st.fps_eff
+                          : (st.fps_cap != 0 ? st.fps_cap : 15));
         size_t frame_cap = bench_cam_max_frame();
         /* +2 给 JPEG 尾部的 CRLF，别在 frame_cap 正好用满时越界一字节 */
         uint8_t *send_buf = heap_caps_malloc(frame_cap + CAM_PART_HDR_CAP + 2,
@@ -204,7 +213,10 @@ static void cam_stream_task(void *arg)
              * 设置页改完立即生效，不要求用户等流重连。 */
             if (now - last_cfg_ms >= 1000) {
                 bench_cam_get_status(&st);
-                if (st.fps_eff != 0) {
+                track_mode = bench_cam_track_mode_active();
+                if (track_mode) {
+                    fps_send = CAM_TRACK_SEND_FPS;
+                } else if (st.fps_eff != 0) {
                     fps_send = st.fps_eff;
                 } else if (st.fps_cap != 0) {
                     fps_send = st.fps_cap;
@@ -255,7 +267,11 @@ static void cam_stream_task(void *arg)
             e = httpd_resp_send_chunk(req, (const char *)send_buf,
                                       (ssize_t)(hlen + len + 2));
             uint32_t send_ms = (uint32_t)((esp_timer_get_time() - send_start_us) / 1000);
-            bench_cam_report_send_time(send_ms);
+            /* 追踪档不喂 cam_rate：否则一次大帧长尾会把网络控制器压低，
+             * 切回 JPEG 档后还带着这个降速值慢慢恢复。 */
+            if (!track_mode) {
+                bench_cam_report_send_time(send_ms);
+            }
             if (e != ESP_OK) {
                 ESP_LOGW(TAG, "send chunk failed: %d", e);
                 break;
