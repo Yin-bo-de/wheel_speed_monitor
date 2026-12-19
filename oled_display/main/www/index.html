@@ -132,6 +132,7 @@
 
 <section data-tab="logs">
   <h2>历史日志</h2>
+  <div class="msg err" id="log-store-msg" style="display:none"></div>
   <div class="log-tools">
     <select id="log-file-sel"></select>
     <button id="log-reload">刷新列表</button>
@@ -691,6 +692,15 @@ function logsFollowScroll() {
 
 function logsRenderList(d) {
   const sel = $("log-file-sel");
+  const storeMsg = $("log-store-msg");
+  if (d.storage_ok === false) {
+    storeMsg.textContent = "日志存储未挂载（" + (d.storage_err || "未知错误") +
+      "）：历史日志不可用，实时日志正常。需要 USB 重新烧录分区表，并擦除 storage 分区（旧 OTA 镜像残留会占住该区域）。";
+    storeMsg.style.display = "";
+  } else {
+    storeMsg.textContent = "";
+    storeMsg.style.display = "none";
+  }
   const files = Array.isArray(d.files) ? d.files : [];
   const items = [];
   for (const f of files) {
@@ -713,7 +723,8 @@ function logsRenderList(d) {
     items.push({ f: f.f, kind: "other", group: "更早", label: f.f + " · " + logsFmtSize(f.size) });
   }
   if (!items.length) {
-    sel.innerHTML = '<option value="">（暂无日志文件）</option>';
+    sel.innerHTML = '<option value="">' +
+      (d.storage_ok === false ? "（存储未挂载）" : "（暂无日志文件）") + '</option>';
     return;
   }
   const buckets = {};
@@ -756,6 +767,7 @@ async function logsRefreshList() {
     ok = true;
   } catch (_) {
     sel.innerHTML = '<option value="">列表加载失败</option>';
+    $("log-store-msg").style.display = "none";
   }
   const name = ok ? sel.value : "";
   if (name) logsLoadFile(name);

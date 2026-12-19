@@ -61,6 +61,7 @@ static volatile bool s_clock_synced;
 static volatile bool s_rotate_pending; /* 首次对时：b 文件 → 日期文件 */
 static volatile bool s_suspended;
 static bool s_fs_ok;                   /* LittleFS 可用；false 时降级为只留实时视图 */
+static esp_err_t s_fs_err;             /* 挂载失败原因（/api/logs/list 回显，便于页面排查） */
 static bool s_files_cap_warned;        /* 文件数超上限只告警一次 */
 static uint32_t s_boot;
 
@@ -613,6 +614,7 @@ esp_err_t bench_log_init(void)
         }
     }
     s_fs_ok = (err == ESP_OK);
+    s_fs_err = err;
     if (!s_fs_ok) {
         /* 非空分区挂载失败：保留历史数据（绝不清），降级为“只留实时视图”。
          * 这样文件系统坏掉时还能打开日志 tab 看实时日志、排查挂载问题。
@@ -957,11 +959,13 @@ static esp_err_t handle_logs_list(httpd_req_t *req)
         .cap = sizeof(jbuf),
         .err = ESP_OK,
     };
-    char buf[160];
+    char buf[224];
     int l = snprintf(buf, sizeof(buf),
-                     "{\"boot\":%lu,\"clock_synced\":%s,\"cur_file\":\"%s\","
+                     "{\"boot\":%lu,\"clock_synced\":%s,\"storage_ok\":%s,"
+                     "\"storage_err\":\"%s\",\"cur_file\":\"%s\","
                      "\"uptime_s\":%llu,\"files\":[",
                      (unsigned long)s_boot, s_clock_synced ? "true" : "false",
+                     s_fs_ok ? "true" : "false", esp_err_to_name(s_fs_err),
                      cur_open ? cur_name : "",
                      (unsigned long long)uptime_seconds());
     jw_put(&w, buf, (size_t)l);
