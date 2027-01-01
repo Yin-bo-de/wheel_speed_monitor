@@ -174,6 +174,45 @@ static int draw_text_scaled(uint8_t fb[UI_FB_SIZE], int x, int y,
     return w;
 }
 
+/* 墨迹宽度：字符步进 6*scale，末字只有 5*scale 宽（去掉右边 1*scale 空隙），
+ * 空串为 0。用于水平居中与右对齐 */
+static int text_width(const char *s, int scale)
+{
+    int n = (int)strlen(s);
+    if (n == 0) {
+        return 0;
+    }
+    return n * 6 * scale - scale;
+}
+
+static void draw_text_centered(uint8_t fb[UI_FB_SIZE], int y,
+                               const char *s, int scale)
+{
+    int x = (UI_FB_W - text_width(s, scale)) / 2;
+    draw_text_scaled(fb, x, y, s, scale);
+}
+
+/* 四角轮速：左上 FL、右上 FR、左下 RL、右下 RR。
+ * 左列左对齐贴边，右列右对齐贴边；上角在黄色区首行 y=0，
+ * 下角在蓝色区末行 y=57，均用 5×7 小字不压黄蓝分界。 */
+static void draw_corner_wheels(const ui_view_t *v, uint8_t fb[UI_FB_SIZE])
+{
+    static const char *const labels[TELEM_WHEEL_COUNT] = {"FL", "FR", "RL", "RR"};
+    for (int i = 0; i < TELEM_WHEEL_COUNT; i++) {
+        char buf[16];
+        if (v->wheel_en[i] && v->wheel_rpm[i] >= 0.0f) {
+            float rpm_f = v->wheel_rpm[i];
+            int rpm = (rpm_f > 9999.0f) ? 9999 : (int)(rpm_f + 0.5f);
+            snprintf(buf, sizeof(buf), "%s %d", labels[i], rpm);
+        } else {
+            snprintf(buf, sizeof(buf), "%s --", labels[i]);
+        }
+        int y = (i < 2) ? 0 : 57;
+        int x = (i == 0 || i == 2) ? 0 : UI_FB_W - text_width(buf, 1);
+        draw_text_scaled(fb, x, y, buf, 1);
+    }
+}
+
 /*落点判定容差：与车端 strategy.c 的 STRATEGY_DETENT_TOL_US、网页的
  * DETENT_TOL_US 同一约定（±20µs），三方不一致屏幕和网页会打架 */
 #define UI_DETENT_TOL_US 20
@@ -221,13 +260,21 @@ void ui_render_main(const ui_view_t *v, uint8_t fb[UI_FB_SIZE])
 {
     fb_clear(fb);
 
-    /* 状态区第 1 行：生效模式（遥控接管也算生效模式） */
+    /* 四角轮速：左上/右上在黄色区首行 y=0，左下/右下在蓝色区末行 y=57，
+     * 只在四角占位，中间留给模式、车速和差速状态 */
+    draw_corner_wheels(v, fb);
+
+    /* 中上：差速控制模式（遥控接管也算生效模式）居中画在黄色区第二行
+     * y=8..14。顶部黄色区只有 16 行，5×7 小字放这一行刚好不跨 y=16 分界 */
     char line[32];
     const char *mode = v->mode_valid ? (v->mode_auto ? "AUTO" : "MANUAL") : "--";
     snprintf(line, sizeof(line), "MODE %s", mode);
-    draw_text(fb, 0, 0, line);
+    draw_text_centered(fb, 8, line, 1);
 
-    /* 主信息：车速大字（3 倍 5×7 字模，字高 21px），单位跟在后面 */
+    /* 中央车速：3 倍字模高 21px，从 y=17 起完全落在蓝色区（y=17..37），
+     * 避开 y=15/16 的黄蓝隔离带。数字与单位 "km/h" 作为一个整体水平居中：
+     * 总宽 = 数字墨迹宽 + 4px 间隔 + 单位墨迹宽；单位 y=31 与数字底边
+     * （y=37）对齐 */
     char num[8];
     if (v->speed_valid) {
         int kmh = (int)(v->speed_kmh + 0.5f);
@@ -240,19 +287,21 @@ void ui_render_main(const ui_view_t *v, uint8_t fb[UI_FB_SIZE])
     } else {
         snprintf(num, sizeof(num), "--");
     }
-    int w = draw_text_scaled(fb, 2, 12, num, 3);
-    draw_text(fb, 2 + w + 4, 22, "km/h");
+    int num_w = text_width(num, 3);
+    int unit_w = text_width("km/h", 1);
+    int x0 = (UI_FB_W - (num_w + 4 + unit_w)) / 2;
+    draw_text_scaled(fb, x0, 17, num, 3);
+    draw_text_scaled(fb, x0 + num_w + 4, 31, "km/h", 1);
 
-    /* 状态区第 2/3 行：前/后差速四态 */
+    /* 中下：前/后差速四态两行，居中画在车速下方（y=40..46、y=49..55） */
     snprintf(line, sizeof(line), "F: %s", phase_label(v, 0));
-    draw_text(fb, 0, 38, line);
+    draw_text_centered(fb, 40, line, 1);
     snprintf(line, sizeof(line), "R: %s", phase_label(v, 1));
-    draw_text(fb, 0, 48, line);
+    draw_text_centered(fb, 49, line, 1);
 
-    /* 传感器故障另起一行，不动上面的车速和差速布局 */
-    if (v->imu_fault) {
-        draw_text(fb, 0, 56, "IMU FAULT");
-    }
+    /* 底部中间：与底部两角轮速同行（y=57），正常显示 RPM 提示四角单位，
+     * 传感器故障时互斥改为 IMU ERR，其余区域不受影响 */
+    draw_text_centered(fb, 57, v->imu_fault ? "IMU ERR" : "RPM", 1);
 }
 
 void ui_render_disconnected(uint8_t fb[UI_FB_SIZE])

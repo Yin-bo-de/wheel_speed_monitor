@@ -129,3 +129,10 @@
 - 根因：`esp_websocket_client_send_text(..., pdMS_TO_TICKS(100))` 把 100ms 传给 `esp_transport_ws_send_raw`，`esp_websocket_client` 对 `wlen==0` 直接 `abort_connection`。C3 是 APSTA，手机走 C3 软 AP 下日志或车端推相机预览时，STA 空口被占 1-3s，C3 的 TCP 发送缓冲（LWIP_TCP_SND_BUF=5760B，50Hz×120B≈6KB/s 约 1s 满）写不进去，100ms 超时立刻升级为整条连接 abort+重连。
 - 做法：C3 上行发送超时 100ms→3000ms（让缓冲排空，att_tx 阻塞不补发旧帧）；IMU 上行 50Hz→25Hz（车端 sampler 是 20Hz，减少缓冲压力）；C3/S3 `/api/logs/file` chunked 下发每 4KB `vTaskDelay(1)` 让出空口/CPU，避免软 AP 整文件下载饿死 STA。
 - 验证：C3 v0.9.2 / S3 v1.12.8 编译通过；真机待测应不再出现 `transport_poll_write(0)` 断链。
+
+### EXP-20270101-05 0.96" 黄蓝双色 SSD1306 顶部 16 行黄色、其余 48 行蓝色，UI 内容不能跨 y=16
+- 模块/场景：C3 `oled_display` 换用同尺寸黄蓝双色 OLED 后，`ui_render` 主视图排版。
+- 现象：原布局 3 倍大字车速画在 y=12..32，黄蓝分界（y=16）从数字顶部切过，数字上黄下蓝。
+- 根因：黄蓝双色模组色区固定（页 0-1 黄、页 2-7 蓝），像素颜色由 y 坐标决定，与显存内容无关。
+- 结论/做法：排版以 y=16 为界，y=15/16 留空作隔离带；四角轮速（上角 y=0、下角 y=57）、模式行 y=8..14、车速大字 y=17..37、差速状态 y=40..55 均落在单一色区。
+- 验证：`test_main_yellow_blue_gap` 断言 y=15/16 整行 0 像素、车速在 y=17..37；宿主机 6 项单测全过，C3 固件 v0.9.3 编译通过。

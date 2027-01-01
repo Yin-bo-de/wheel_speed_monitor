@@ -88,6 +88,10 @@ static void display_task(void *arg)
                 ui_view_t v;
                 memset(&v, 0, sizeof(v));
                 v.speed_valid = speed_calc_kmh(&in, &v.speed_kmh);
+                for (int i = 0; i < TELEM_WHEEL_COUNT; i++) {
+                    v.wheel_en[i] = st.view.wheel_en[i];
+                    v.wheel_rpm[i] = st.view.wheel_rpm[i];
+                }
                 v.mode_valid = st.view.has_mode;
                 v.mode_auto = st.view.mode_auto;
                 v.has_servo_cmd = st.view.has_servo_cmd;
