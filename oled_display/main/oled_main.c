@@ -38,8 +38,11 @@ static const char *TAG = "oledmain";
 
 #define BOOT_INFO_MS 8000   /* 开机信息小页面停留时长 */
 #define DISPLAY_PERIOD_MS 200
+#define CAL_OK_HOLD_MS 2000u /* 校准完成提示保持时长 */
 
 static dev_cfg_t s_cfg;
+static uint32_t s_calib_ok_until;  /* CAL OK 保持窗口截止时刻 */
+static bool s_calib_prev_busy;     /* 上一帧是否处于校准中（测下降沿） */
 
 static void display_task(void *arg)
 {
@@ -55,6 +58,35 @@ static void display_task(void *arg)
         }
         uint32_t now = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
 
+        /* 姿态校准状态：无传感器时 snapshot.calibrating 也可能为 true，
+         * 必须用 sensor_ok 门控；calibrating 下降沿且姿态有效时开 2s
+         * 的 CAL OK 保持窗口 */
+        attitude_snapshot_t as;
+        attitude_link_snapshot(&as);
+        bool calib_busy = as.sensor_ok && as.calibrating;
+        if (!as.sensor_ok) {
+            s_calib_ok_until = 0;
+        } else if (s_calib_prev_busy && !calib_busy && as.valid) {
+            s_calib_ok_until = now + CAL_OK_HOLD_MS;
+        }
+        s_calib_prev_busy = calib_busy;
+
+        ui_calib_t calib = {.state = UI_CALIB_NONE, .pct = 0};
+        if (calib_busy) {
+            uint32_t pct = 0;
+            if (as.calib_total_ms > 0) {
+                pct = (uint32_t)((uint64_t)as.calib_elapsed_ms * 100u /
+                                 as.calib_total_ms);
+            }
+            if (pct > 99) {
+                pct = 99;
+            }
+            calib.state = UI_CALIB_BUSY;
+            calib.pct = (uint8_t)pct;
+        } else if (as.sensor_ok && now < s_calib_ok_until) {
+            calib.state = UI_CALIB_OK;
+        }
+
         if (now < boot_until) {
             char ip[16];
             net_wifi_ip(ip, sizeof(ip));
@@ -66,6 +98,7 @@ static void display_task(void *arg)
                 .ap_ip = NET_WIFI_AP_IP,
                 .diam_mm = dev_cfg_diam_mm(&s_cfg),
                 .disconnect_ms = s_cfg.disconnect_ms,
+                .calib = calib,
             };
             ui_render_info(&info, fb);
         } else {
@@ -76,7 +109,7 @@ static void display_task(void *arg)
             bool link_ok = st.last_frame_ms != 0 &&
                            (now - st.last_frame_ms) <= s_cfg.disconnect_ms;
             if (!link_ok) {
-                ui_render_disconnected(fb);
+                ui_render_disconnected(&calib, fb);
             } else {
                 speed_calc_in_t in = {
                     .diam_mm = dev_cfg_diam_mm(&s_cfg),
@@ -96,9 +129,8 @@ static void display_task(void *arg)
                 v.mode_auto = st.view.mode_auto;
                 v.has_servo_cmd = st.view.has_servo_cmd;
                 /* 姿态传感器掉线/读取失败只提示一行，不挡车速与差速显示 */
-                attitude_snapshot_t as;
-                attitude_link_snapshot(&as);
                 v.imu_fault = !as.sensor_ok;
+                v.calib = calib;
                 for (int i = 0; i < TELEM_DIFF_COUNT; i++) {
                     v.phase[i] = st.view.phase[i];
                     v.phase_en[i] = st.view.phase_en[i];

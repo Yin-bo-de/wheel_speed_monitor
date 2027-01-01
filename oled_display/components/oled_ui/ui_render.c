@@ -256,6 +256,26 @@ static const char *phase_label(const ui_view_t *v, int i)
     }
 }
 
+/* 生成校准行文案：NONE/NULL 返回 false，其余写入 buf 并返回 true。
+ * BUSY 固定 18 字符宽（"CAL %2u%% HOLD STILL"，pct 截到 99），
+ * OK 为 "CAL OK"。 */
+static bool calib_line(const ui_calib_t *c, char *buf, size_t n)
+{
+    if (c == NULL || c->state == UI_CALIB_NONE) {
+        return false;
+    }
+    if (c->state == UI_CALIB_OK) {
+        snprintf(buf, n, "CAL OK");
+    } else {
+        unsigned pct = c->pct;
+        if (pct > 99) {
+            pct = 99;
+        }
+        snprintf(buf, n, "CAL %2u%% HOLD STILL", pct);
+    }
+    return true;
+}
+
 void ui_render_main(const ui_view_t *v, uint8_t fb[UI_FB_SIZE])
 {
     fb_clear(fb);
@@ -265,11 +285,18 @@ void ui_render_main(const ui_view_t *v, uint8_t fb[UI_FB_SIZE])
     draw_corner_wheels(v, fb);
 
     /* 中上：差速控制模式（遥控接管也算生效模式）居中画在黄色区第二行
-     * y=8..14。顶部黄色区只有 16 行，5×7 小字放这一行刚好不跨 y=16 分界 */
+     * y=8..14。顶部黄色区只有 16 行，5×7 小字放这一行刚好不跨 y=16 分界。
+     * 姿态校准期间/刚完成时（传感器正常）临时改为校准文案，
+     * 传感器故障时不显示 CAL，保持 MODE 行 */
     char line[32];
-    const char *mode = v->mode_valid ? (v->mode_auto ? "AUTO" : "MANUAL") : "--";
-    snprintf(line, sizeof(line), "MODE %s", mode);
-    draw_text_centered(fb, 8, line, 1);
+    if (!v->imu_fault && calib_line(&v->calib, line, sizeof(line))) {
+        draw_text_centered(fb, 8, line, 1);
+    } else {
+        const char *mode =
+            v->mode_valid ? (v->mode_auto ? "AUTO" : "MANUAL") : "--";
+        snprintf(line, sizeof(line), "MODE %s", mode);
+        draw_text_centered(fb, 8, line, 1);
+    }
 
     /* 中央车速：3 倍字模高 21px，从 y=17 起完全落在蓝色区（y=17..37），
      * 避开 y=15/16 的黄蓝隔离带。数字与单位 "km/h" 作为一个整体水平居中：
@@ -304,7 +331,7 @@ void ui_render_main(const ui_view_t *v, uint8_t fb[UI_FB_SIZE])
     draw_text_centered(fb, 57, v->imu_fault ? "IMU ERR" : "RPM", 1);
 }
 
-void ui_render_disconnected(uint8_t fb[UI_FB_SIZE])
+void ui_render_disconnected(const ui_calib_t *calib, uint8_t fb[UI_FB_SIZE])
 {
     fb_clear(fb);
     /* 断开标记：边框 + 居中文本，和正常画面一眼区分 */
@@ -322,6 +349,11 @@ void ui_render_disconnected(uint8_t fb[UI_FB_SIZE])
     const char *sub = "no telemetry";
     w = (int)strlen(sub) * 6 - 1;
     draw_text(fb, (UI_FB_W - w) / 2, 34, sub);
+    /* 校准中/刚完成时在断线框下方 y=54 居中补一行校准状态 */
+    char line[32];
+    if (calib_line(calib, line, sizeof(line))) {
+        draw_text_centered(fb, 54, line, 1);
+    }
 }
 
 void ui_render_info(const ui_info_t *info, uint8_t fb[UI_FB_SIZE])
@@ -339,9 +371,14 @@ void ui_render_info(const ui_info_t *info, uint8_t fb[UI_FB_SIZE])
              (info->ap_ip != NULL) ? info->ap_ip : "");
     draw_text_n(fb, 0, 28, line, 21);
 
-    snprintf(line, sizeof(line), "D %.1fmm DIS %.1fs",
-             (double)info->diam_mm, (double)info->disconnect_ms / 1000.0);
-    draw_text_n(fb, 0, 40, line, 21);
+    /* 第 4 行：校准中/刚完成时优先显示校准行，否则显示配置摘要 */
+    if (calib_line(&info->calib, line, sizeof(line))) {
+        draw_text_n(fb, 0, 40, line, 21);
+    } else {
+        snprintf(line, sizeof(line), "D %.1fmm DIS %.1fs",
+                 (double)info->diam_mm, (double)info->disconnect_ms / 1000.0);
+        draw_text_n(fb, 0, 40, line, 21);
+    }
 
     /* 版本和 STA IP 并一行：IP 没拿到就显示 (waiting)，现场看连接状态 */
     snprintf(line, sizeof(line), "V%s %s",

@@ -164,7 +164,7 @@ static void test_disconnected_marker(void)
 {
     static uint8_t fb[UI_FB_SIZE];
     memset(fb, 0xFF, sizeof(fb)); /* 先弄脏，确保清屏 */
-    ui_render_disconnected(fb);
+    ui_render_disconnected(NULL, fb);
 
     /* 边框两条横线 + 两条竖线 */
     TEST_ASSERT_EQUAL_INT(122, count_pixels(fb, 3, 18, 124, 18));
@@ -186,6 +186,7 @@ static void test_info_page_lines(void)
         .ap_ip = "192.168.7.1",
         .diam_mm = 66.0f,
         .disconnect_ms = 2000,
+        .calib = {.state = UI_CALIB_NONE, .pct = 0},
     };
     ui_render_info(&info, fb);
     /* 五行信息各自出图 */
@@ -305,6 +306,135 @@ static void test_main_imu_fault_banner(void)
     }
 }
 
+/* 主视图校准中：临时占用 MODE 行（y=8..14），18 字符宽 107px 居中
+ * x=10..116，个位数 pct 与两位数位置一致；其余区域不动 */
+static void test_main_calib_busy_line(void)
+{
+    static uint8_t fb_base[UI_FB_SIZE], fb[UI_FB_SIZE];
+    ui_view_t v = view_ok();
+    ui_render_main(&v, fb_base);
+
+    v.calib.state = UI_CALIB_BUSY;
+    v.calib.pct = 5;
+    ui_render_main(&v, fb);
+    TEST_ASSERT_EQUAL_INT(10, min_lit_x(fb, 0, UI_FB_W - 1, 8, 14));
+    TEST_ASSERT_EQUAL_INT(116, max_lit_x(fb, 8, 14));
+    TEST_ASSERT_TRUE(count_pixels(fb, 10, 8, 116, 14) > 80);
+    /* 黄蓝隔离带与 y=56 仍为空 */
+    TEST_ASSERT_EQUAL_INT(0, count_pixels(fb, 0, 15, 127, 15));
+    TEST_ASSERT_EQUAL_INT(0, count_pixels(fb, 0, 16, 127, 16));
+    TEST_ASSERT_EQUAL_INT(0, count_pixels(fb, 0, 56, 127, 56));
+    /* 底部 RPM 仍在，y=16 以下（车速/差速/四角轮速/RPM）与基线逐字节一致 */
+    TEST_ASSERT_TRUE(count_pixels(fb, 55, 57, 71, 63) > 5);
+    TEST_ASSERT_EQUAL_MEMORY(fb_base + 2 * UI_FB_W, fb + 2 * UI_FB_W,
+                             UI_FB_SIZE - 2 * UI_FB_W);
+
+    /* 两位数进度位置不变 */
+    v.calib.pct = 62;
+    ui_render_main(&v, fb);
+    TEST_ASSERT_EQUAL_INT(10, min_lit_x(fb, 0, UI_FB_W - 1, 8, 14));
+    TEST_ASSERT_EQUAL_INT(116, max_lit_x(fb, 8, 14));
+}
+
+/* 主视图校准完成：同位置显示 "CAL OK"，宽 35px 居中 x=46..80 */
+static void test_main_calib_ok_line(void)
+{
+    static uint8_t fb[UI_FB_SIZE];
+    ui_view_t v = view_ok();
+    v.calib.state = UI_CALIB_OK;
+    ui_render_main(&v, fb);
+    TEST_ASSERT_EQUAL_INT(46, min_lit_x(fb, 0, UI_FB_W - 1, 8, 14));
+    TEST_ASSERT_EQUAL_INT(80, max_lit_x(fb, 8, 14));
+    TEST_ASSERT_TRUE(count_pixels(fb, 46, 8, 80, 14) > 10);
+    TEST_ASSERT_EQUAL_INT(0, count_pixels(fb, 0, 15, 127, 15));
+    TEST_ASSERT_EQUAL_INT(0, count_pixels(fb, 0, 16, 127, 16));
+}
+
+/* 传感器故障优先：imu_fault=true 时即使 calib=BUSY/OK 也不显示 CAL，
+ * MODE 行与底部 IMU ERR 保持在原位置，整帧与无校准故障画面逐字节一致 */
+static void test_main_calib_imu_fault_priority(void)
+{
+    static uint8_t fb_none[UI_FB_SIZE], fb_busy[UI_FB_SIZE], fb_ok[UI_FB_SIZE];
+    ui_view_t v = view_ok();
+    v.imu_fault = true;
+    ui_render_main(&v, fb_none);
+
+    v.calib.state = UI_CALIB_BUSY;
+    v.calib.pct = 62;
+    ui_render_main(&v, fb_busy);
+    TEST_ASSERT_EQUAL_MEMORY(fb_none, fb_busy, UI_FB_SIZE);
+
+    v.calib.state = UI_CALIB_OK;
+    ui_render_main(&v, fb_ok);
+    TEST_ASSERT_EQUAL_MEMORY(fb_none, fb_ok, UI_FB_SIZE);
+
+    /* MODE AUTO 行仍在 x=37..89，底部是 IMU ERR x=43..83 */
+    TEST_ASSERT_EQUAL_INT(37, min_lit_x(fb_busy, 0, UI_FB_W - 1, 8, 14));
+    TEST_ASSERT_EQUAL_INT(89, max_lit_x(fb_busy, 8, 14));
+    TEST_ASSERT_TRUE(count_pixels(fb_busy, 43, 57, 83, 63) > 5);
+    TEST_ASSERT_EQUAL_INT(0, count_pixels(fb_busy, 41, 57, 42, 63));
+    TEST_ASSERT_EQUAL_INT(0, count_pixels(fb_busy, 84, 57, 86, 63));
+}
+
+/* 信息页校准行：BUSY 左对齐 x=0..106，OK 左对齐 x=0..34，
+ * 其它行照常出图 */
+static void test_info_calib_line(void)
+{
+    static uint8_t fb[UI_FB_SIZE];
+    ui_info_t info = {
+        .ip = "192.168.2.10",
+        .version = "0.1.0",
+        .ap_ssid = "oled-setup",
+        .ap_ip = "192.168.7.1",
+        .diam_mm = 66.0f,
+        .disconnect_ms = 2000,
+        .calib = {.state = UI_CALIB_BUSY, .pct = 62},
+    };
+    ui_render_info(&info, fb);
+    TEST_ASSERT_EQUAL_INT(0, min_lit_x(fb, 0, UI_FB_W - 1, 40, 46));
+    TEST_ASSERT_EQUAL_INT(106, max_lit_x(fb, 40, 46));
+    TEST_ASSERT_TRUE(count_pixels(fb, 0, 4, 127, 10) > 5);
+    TEST_ASSERT_TRUE(count_pixels(fb, 0, 16, 127, 22) > 5);
+    TEST_ASSERT_TRUE(count_pixels(fb, 0, 28, 127, 34) > 5);
+    TEST_ASSERT_TRUE(count_pixels(fb, 0, 52, 127, 58) > 5);
+
+    info.calib.state = UI_CALIB_OK;
+    info.calib.pct = 0;
+    ui_render_info(&info, fb);
+    TEST_ASSERT_EQUAL_INT(0, min_lit_x(fb, 0, UI_FB_W - 1, 40, 46));
+    TEST_ASSERT_EQUAL_INT(34, max_lit_x(fb, 40, 46));
+    TEST_ASSERT_TRUE(count_pixels(fb, 0, 4, 127, 10) > 5);
+    TEST_ASSERT_TRUE(count_pixels(fb, 0, 16, 127, 22) > 5);
+    TEST_ASSERT_TRUE(count_pixels(fb, 0, 28, 127, 34) > 5);
+    TEST_ASSERT_TRUE(count_pixels(fb, 0, 52, 127, 58) > 5);
+}
+
+/* 断线画面：带校准时在断线框下方 y=54..60 居中画校准行；
+ * 传 NULL/NONE 时该区域为空且画面与 baseline 一致 */
+static void test_disconnected_calib_line(void)
+{
+    static uint8_t fb_cal[UI_FB_SIZE], fb_ok[UI_FB_SIZE];
+    static uint8_t fb_none[UI_FB_SIZE], fb_none2[UI_FB_SIZE];
+
+    ui_calib_t calib = {.state = UI_CALIB_BUSY, .pct = 62};
+    ui_render_disconnected(&calib, fb_cal);
+    TEST_ASSERT_EQUAL_INT(122, count_pixels(fb_cal, 3, 18, 124, 18));
+    TEST_ASSERT_EQUAL_INT(10, min_lit_x(fb_cal, 0, UI_FB_W - 1, 54, 60));
+    TEST_ASSERT_EQUAL_INT(116, max_lit_x(fb_cal, 54, 60));
+    TEST_ASSERT_TRUE(count_pixels(fb_cal, 10, 54, 116, 60) > 50);
+
+    ui_calib_t ok = {.state = UI_CALIB_OK, .pct = 0};
+    ui_render_disconnected(&ok, fb_ok);
+    TEST_ASSERT_EQUAL_INT(46, min_lit_x(fb_ok, 0, UI_FB_W - 1, 54, 60));
+    TEST_ASSERT_EQUAL_INT(80, max_lit_x(fb_ok, 54, 60));
+
+    ui_calib_t none = {.state = UI_CALIB_NONE, .pct = 0};
+    ui_render_disconnected(NULL, fb_none);
+    ui_render_disconnected(&none, fb_none2);
+    TEST_ASSERT_EQUAL_MEMORY(fb_none, fb_none2, UI_FB_SIZE);
+    TEST_ASSERT_EQUAL_INT(0, count_pixels(fb_none, 0, 54, 127, 63));
+}
+
 NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_main_layout, "test_main_layout", __LINE__);
     UnityDefaultTestRun(test_main_yellow_blue_gap, "test_main_yellow_blue_gap", __LINE__);
@@ -316,4 +446,9 @@ NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_manual_lock_cmd_shows_lock, "test_manual_lock_cmd_shows_lock", __LINE__);
     UnityDefaultTestRun(test_manual_pending_sync_wins, "test_manual_pending_sync_wins", __LINE__);
     UnityDefaultTestRun(test_main_imu_fault_banner, "test_main_imu_fault_banner", __LINE__);
+    UnityDefaultTestRun(test_main_calib_busy_line, "test_main_calib_busy_line", __LINE__);
+    UnityDefaultTestRun(test_main_calib_ok_line, "test_main_calib_ok_line", __LINE__);
+    UnityDefaultTestRun(test_main_calib_imu_fault_priority, "test_main_calib_imu_fault_priority", __LINE__);
+    UnityDefaultTestRun(test_info_calib_line, "test_info_calib_line", __LINE__);
+    UnityDefaultTestRun(test_disconnected_calib_line, "test_disconnected_calib_line", __LINE__);
 )
