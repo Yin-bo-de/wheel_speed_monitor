@@ -1,6 +1,7 @@
 /* bench_log 实现：环形缓冲 + vprintf 钩子 + esp_timer 刷盘 + 轮转/配额。
  * 照搬车端同源实现，按 C3 条件裁剪：无 PSRAM（全部内部 RAM）、4MB flash
- * 里 storage 分区约 1.1MB（单文件 64KiB 封顶、总配额 768KiB）、环 128 行。
+ * 里 storage 分区约 1.1MB（日志总量配额 768KiB，超出删最旧文件腾空间）、
+ * 环 128 行。
  * 刷盘全部在 esp_timer 任务上下文（不新增 FreeRTOS 任务）；OTA 联动由
  * ota_portal 在 httpd 任务里调 flush_now/suspend（flush_now 与定时器互斥）。 */
 #include "bench_log.h"
@@ -35,8 +36,14 @@ static const char *TAG = "blog";
 #define LOG_RING_COUNT  128
 #define LOG_FLUSH_MS    2000   /* 崩溃最多丢最后 2s 日志 */
 #define LOG_DIRTY_TRIGGER (4u * 1024u) /* 脏字节 > 4KB 提前刷 */
-#define LOG_FILE_MAX_BYTES (64u * 1024u) /* 单小时文件封顶（storage 约 1.1MB） */
-#define LOG_QUOTA       (768u * 1024u)   /* 约分区可用空间 75% */
+/* 日志总量配额：每次刷盘后总量超过它就删最旧的非当前文件腾空间，新日志
+ * 照常落盘；只有当前小时文件自己就超过配额（没有旧文件可删）时才不再清理，
+ * 让它继续写到分区写满（写失败即停，等轮转清理）。配额 768KiB 给 1152KiB
+ * 分区留出 LittleFS 元数据与 GC 余量，不追求把 flash 写到一滴不剩 */
+#define LOG_QUOTA       (768u * 1024u)
+/* 整包下发阈值：C3 无 PSRAM，超过 64KiB 的文件不 malloc 整包，改走 chunked
+ * 流式下发（页面 fetch+Blob 能正常保存，见 handle_logs_file 注释） */
+#define LOG_WHOLE_SEND_MAX (64u * 1024u)
 #define LOG_SNAP_LINES  16     /* 每批刷盘行数（~3.7KB 写入） */
 #define LOG_NAME_MAX    32
 #define LOG_LIVE_BATCH  16     /* live 每次在锁内最多拷 16 行，放锁后再发送 */
@@ -54,8 +61,11 @@ static volatile uint32_t s_flush_cursor;
 static volatile size_t s_dirty;        /* 待刷字节数（含每行换行），不是行数 */
 static FILE *s_cur;
 static char s_cur_name[LOG_NAME_MAX];
-static size_t s_cur_size;              /* 当前文件已写字节，用于 64KiB 封顶 */
-static bool s_cap_warned;              /* 当前文件封顶告警只打一次 */
+static size_t s_cur_size;              /* 当前文件已写字节 */
+static size_t s_used;                  /* 全部日志文件总字节（flush 据此触发配额清理） */
+static bool s_quota_solo;              /* 只剩当前文件仍超配额：轮转前不再重复扫描 */
+static bool s_full;                    /* 写盘失败（多为分区满）：本小时丢弃，轮转重试 */
+static bool s_full_warned;             /* 写满告警只打一次 */
 static esp_timer_handle_t s_urgent_timer; /* 脏字节超阈值时的提前刷（一次性） */
 static volatile bool s_clock_synced;
 static volatile bool s_rotate_pending; /* 首次对时：b 文件 → 日期文件 */
@@ -242,10 +252,15 @@ static void set_rotate_pending(void)
 
 /* ---- 配额清理 ---- */
 
-static void cleanup_quota(void)
+/* 配额清理：总量超 LOG_QUOTA 时删最旧的非保护文件，直到回到配额内。
+ * 保护对象：当前正在写的文件；启动时还没有当前文件，则保护最新一个
+ * （删除顺序最靠后的），避免单个文件超配额时把最新日志整份删掉。
+ * 清理后把剩余总字节写回 s_used，供 flush 判断下次何时再触发。
+ * 返回 false 表示本轮没跑成（无存储/没内存），调用方下次再试。 */
+static bool cleanup_quota(void)
 {
     if (!s_fs_ok) {
-        return;
+        return false;
     }
     /* 删除计划的 cur 保护名在锁内取最新值（本函数与 open/close 都在
      * s_flush_lock 下串行，锁只用于和 httpd list 的并发读隔离） */
@@ -254,7 +269,8 @@ static void cleanup_quota(void)
 
     size_t found = count_log_files();
     if (found == 0) {
-        return;
+        s_used = 0;
+        return true;
     }
     if (found > LOG_MAX_FILES) {
         found = LOG_MAX_FILES;
@@ -270,29 +286,49 @@ static void cleanup_quota(void)
         free(ents);
         free(infos);
         free(del);
-        return;
+        return false;
     }
 
     size_t n = fill_log_files(ents, found);
+    size_t total = 0;
     for (size_t i = 0; i < n; i++) {
         infos[i].name = ents[i].name; /* 名字内嵌在 ents 里，不另拷贝 */
         infos[i].size = ents[i].size;
+        total += ents[i].size;
+    }
+
+    const char *protect = cur_open ? cur_name : NULL;
+    if (protect == NULL && n > 0) {
+        size_t newest = 0;
+        for (size_t i = 1; i < n; i++) {
+            if (log_list_entry_cmp(&ents[i], &ents[newest]) > 0) {
+                newest = i;
+            }
+        }
+        protect = ents[newest].name;
     }
 
     /* 删除清单上限取文件总数：文件多时一轮就能删到配额内 */
-    size_t nd = log_plan_deletes(infos, n, LOG_QUOTA,
-                                 cur_open ? cur_name : NULL, del, n);
+    size_t nd = log_plan_deletes(infos, n, LOG_QUOTA, protect, del, n);
     for (size_t i = 0; i < nd; i++) {
         char path[48];
         log_path(del[i], path, sizeof(path));
         if (unlink(path) == 0) {
             ESP_LOGI(TAG, "quota: dropped %s", del[i]);
+            for (size_t j = 0; j < n; j++) {
+                if (strcmp(ents[j].name, del[i]) == 0) {
+                    total = (total >= ents[j].size) ? total - ents[j].size : 0;
+                    break;
+                }
+            }
         }
     }
+    s_used = total;
 
     free(del);
     free(infos);
     free(ents);
+    return true;
 }
 
 /* ---- 轮转与刷盘 ---- */
@@ -319,8 +355,7 @@ static bool open_log_file(void)
         return false; /* 下个刷盘周期重试 */
     }
 
-    /* 追加模式可能接着已有文件写（同小时重启）：记录当前大小，
-     * 64KiB 封顶要从已有字节继续累加 */
+    /* 追加模式可能接着已有文件写（同小时重启）：记录当前大小 */
     size_t size = 0;
     if (fseek(f, 0, SEEK_END) == 0) {
         long sz = ftell(f);
@@ -329,7 +364,9 @@ static bool open_log_file(void)
         }
     }
     s_cur_size = size;
-    s_cap_warned = false;
+    s_quota_solo = false;
+    s_full = false;
+    s_full_warned = false;
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
     FILE *old = s_cur;
@@ -362,7 +399,6 @@ static void close_log_file(void)
         fclose(f);
     }
     s_cur_size = 0;
-    s_cap_warned = false;
 }
 
 /* 拷贝一批脏行 → 轮转检查 → 追加写盘。调用方持有 s_flush_lock。 */
@@ -399,7 +435,10 @@ static void flush_once(void)
             for (size_t i = 0; i < n; i++) {
                 bytes += (size_t)snap[i].len + 1; /* 落盘每行补 '\n' */
             }
-            s_flush_cursor = next;
+            /* 游标停在本批实际写出的最后一行（snap[n-1].seq）。不能写 next：
+             * next 是环的 next_seq，未一次拷完（n==cap）时会跳过剩余行；
+             * 即使 n<cap，写 next 也会跳过下一条新行 seq=next。 */
+            s_flush_cursor = snap[n - 1].seq;
             s_dirty = (s_dirty > bytes) ? s_dirty - bytes : 0;
         }
         xSemaphoreGive(s_lock);
@@ -410,8 +449,10 @@ static void flush_once(void)
             /* 没有新行也要把首次对时的轮转做掉，否则 b 文件会一直写到
              * 下一小时；无文件时不必现在开空文件，下次有行时按新时钟命名 */
             if (pending && cur_file_snapshot(NULL, 0)) {
-                close_log_file();
+                /* 先清理再关：当前文件还在打开状态会被保护，不会因为自身
+                 * 超配额被整份删掉 */
                 cleanup_quota();
+                close_log_file();
                 if (!open_log_file()) {
                     set_rotate_pending();
                 }
@@ -434,8 +475,10 @@ static void flush_once(void)
             /* 无文件 → 开；时钟若已对时，这里直接开日期文件 */
             (void)open_log_file();
         } else if (rotate) {
-            close_log_file();
+            /* 先清理再关：当前文件仍在打开状态会被保护（最新日志不删），
+             * 清理完再切到新文件 */
             cleanup_quota();
+            close_log_file();
             (void)open_log_file();
         }
 
@@ -450,27 +493,47 @@ static void flush_once(void)
         /* 开成功后 pending 已消费：新文件就是按当前时钟/开机小时命名的，
          * 下一批不用再白关白开一次 */
 
+        if (s_full) {
+            /* 上次写盘失败（多半分区满）：行已从脏游标消费，丢弃这批等轮转；
+             * 轮转路径会先清理旧文件再开新文件，恢复写入 */
+            continue;
+        }
+
+        bool ok = true;
         for (size_t i = 0; i < n; i++) {
             size_t line_bytes = (size_t)snap[i].len + 1;
-            if (s_cur_size + line_bytes > LOG_FILE_MAX_BYTES) {
-                /* 单文件封顶：停止写盘但行已从 dirty 游标消费（丢弃），
-                 * RAM 环不会因此堆积；每文件只告警一次 */
-                if (!s_cap_warned) {
-                    s_cap_warned = true;
-                    ESP_LOGW(TAG, "log file reached %u KiB, dropping until rotate",
-                             (unsigned)(LOG_FILE_MAX_BYTES / 1024));
-                }
-                break; /* 本批剩余行同样丢弃 */
+            if (fputs(snap[i].text, s_cur) == EOF || fputc('\n', s_cur) == EOF) {
+                ok = false;
+                break;
             }
-            fputs(snap[i].text, s_cur);
-            fputc('\n', s_cur);
             s_cur_size += line_bytes;
+            s_used += line_bytes;
         }
-        fflush(s_cur);
+        if (ok && fflush(s_cur) != 0) {
+            ok = false;
+        }
         /* LittleFS 的文件长度只在 fsync/close 时提交到目录项：只 fflush 时
          * 正在写的文件对其它句柄（HTTP 预览/下载）仍显示旧长度（新文件为 0），
          * 读到空内容。这里每批刷盘后显式 fsync 一次提交元数据 */
-        (void)fsync(fileno(s_cur));
+        if (ok && fsync(fileno(s_cur)) != 0) {
+            ok = false;
+        }
+        if (!ok) {
+            s_full = true;
+            if (!s_full_warned) {
+                s_full_warned = true;
+                ESP_LOGW(TAG, "log write failed (flash full?), dropping until rotate");
+            }
+            clearerr(s_cur);
+            continue;
+        }
+        /* 总量超配额就删最旧的非当前文件腾空间，新日志继续落盘；删光旧文件
+         * 后仍超说明当前文件自己就比配额大，轮转前不再每批重复扫描 */
+        if (!s_quota_solo && s_used > LOG_QUOTA) {
+            if (cleanup_quota() && s_used > LOG_QUOTA) {
+                s_quota_solo = true;
+            }
+        }
     }
 }
 
@@ -996,8 +1059,9 @@ static esp_err_t handle_logs_list(httpd_req_t *req)
     return httpd_resp_send_chunk(req, NULL, 0);
 }
 
-/* GET /api/logs/file?f=<name>：整文件原始文本下发（单文件 ≤64KiB，
- * 搜索/过滤放前端）。文件名经 log_name_parse 白名单校验，防路径穿越。 */
+/* GET /api/logs/file?f=<name>：整文件原始文本下发（单文件最大到分区写满
+ * 约 1MiB，>64KiB 走 chunked），搜索/过滤放前端。文件名经 log_name_parse
+ * 白名单校验，防路径穿越。 */
 static esp_err_t handle_logs_file(httpd_req_t *req)
 {
     char f[LOG_NAME_MAX];
@@ -1032,12 +1096,13 @@ static esp_err_t handle_logs_file(httpd_req_t *req)
     /* 整包一次下发：httpd 会自动带 Content-Length，不再走 chunked。
      * chunked + attachment 且无长度的响应会让手机下载管理器一直卡在“下载中”
      * （见 docs/2026-12-18-日志下载修复与追踪档VGA实施计划.md 2.1）。
-     * C3 无 PSRAM，单文件封顶 64KiB，整包缓冲从内部堆临时分配；分配/读取
-     * 失败回退 chunked（页面下载走 fetch+Blob，chunked 也能正常保存）。 */
+     * C3 无 PSRAM，只有 ≤LOG_WHOLE_SEND_MAX 的文件才从内部堆临时分配整包；
+     * 更大的文件（持续日志可写到数百 KiB）直接走 chunked，页面下载走
+     * fetch+Blob，chunked 也能正常保存。分配/读取失败同样回退 chunked。 */
     if (fseek(fp, 0, SEEK_END) == 0) {
         long sz = ftell(fp);
         fseek(fp, 0, SEEK_SET);
-        if (sz > 0 && (size_t)sz <= LOG_FILE_MAX_BYTES + 4u * 1024u) {
+        if (sz > 0 && (size_t)sz <= LOG_WHOLE_SEND_MAX) {
             char *whole = malloc((size_t)sz);
             if (whole != NULL) {
                 /* 以实际读到的字节数为准：当前文件可能正被刷盘任务追加 */

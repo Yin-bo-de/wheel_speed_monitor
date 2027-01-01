@@ -43,12 +43,14 @@ typedef struct {
     float gyro_bias[3];
     float gyro_lp[3];       /* 低通后的角速度：静止检测与零偏慢跟踪 */
     float acc_norm_lp;      /* 低通后的加速度模长 */
-    float up_lp[3];         /* 低通归一化的重力方向（世界竖直轴在本体系投影） */
+    float acc_norm_ref;     /* 校准时的加速度模长基准（避免传感器比例误差误判静止） */
+    float up_lp[3];         /* 融合俯仰/横滚算出的重力方向（世界竖直轴在本体系投影） */
     uint32_t still_ms;      /* 连续静止时长 */
     float yaw_deg;
     float pitch_deg;        /* 内部绝对俯仰，未减零点 */
     float roll_deg;         /* 内部绝对横滚，未减零点 */
     float pitch_offset_deg; /* 校准姿态的俯仰，输出时减掉 */
+    float roll_offset_deg;  /* 校准姿态的横滚，输出时减掉 */
     bool ready;
     bool calibrating;
     bool have_last;

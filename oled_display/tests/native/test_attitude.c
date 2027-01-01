@@ -198,6 +198,50 @@ static void test_yaw_full_turn_tracking(void)
     TEST_ASSERT_FLOAT_WITHIN(1.5f, 0.0f, out.pitch_deg);
 }
 
+/* 已知俯仰/横滚时的磁航向：m = R_z(yaw) R_x(pitch) R_y(-roll) m0 */
+static void rotated_mag_full(float yaw_right, float pitch_fwd, float roll_right,
+                             float out[3])
+{
+    float yr = yaw_right * PI_F / 180.0f;
+    float pr = pitch_fwd * PI_F / 180.0f;
+    float rr = roll_right * PI_F / 180.0f;
+    /* R_y(-roll) */
+    float cr = cosf(rr);
+    float sr = sinf(rr);
+    float x1 = cr * M0[0] - sr * M0[2];
+    float y1 = M0[1];
+    float z1 = sr * M0[0] + cr * M0[2];
+    /* R_x(pitch) */
+    float cp = cosf(pr);
+    float sp = sinf(pr);
+    float x2 = x1;
+    float y2 = cp * y1 - sp * z1;
+    float z2 = sp * y1 + cp * z1;
+    /* R_z(yaw) */
+    float cy = cosf(yr);
+    float sy = sinf(yr);
+    out[0] = cy * x2 - sy * y2;
+    out[1] = sy * x2 + cy * y2;
+    out[2] = z2;
+}
+
+static void test_mag_yaw_with_mpu_tilt(void)
+{
+    static const struct {
+        float yaw, pitch, roll;
+    } cases[] = {
+        {0.0f, 0.0f, 0.0f},    {35.0f, 0.0f, 0.0f},   {0.0f, 20.0f, 0.0f},
+        {0.0f, 0.0f, 10.0f},   {30.0f, 20.0f, 10.0f}, {-70.0f, -15.0f, -8.0f},
+        {120.0f, 10.0f, 5.0f},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        float m[3];
+        rotated_mag_full(cases[i].yaw, cases[i].pitch, cases[i].roll, m);
+        float yaw = attitude_mag_yaw_deg(M0, m, cases[i].pitch, cases[i].roll);
+        TEST_ASSERT_FLOAT_WITHIN(0.5f, 0.0f, wrap180f(yaw - cases[i].yaw));
+    }
+}
+
 NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_calibration_zeroes_attitude,
                         "test_calibration_zeroes_attitude", __LINE__);
@@ -209,4 +253,6 @@ NATIVE_TEST_MAIN(
                         __LINE__);
     UnityDefaultTestRun(test_yaw_full_turn_tracking,
                         "test_yaw_full_turn_tracking", __LINE__);
+    UnityDefaultTestRun(test_mag_yaw_with_mpu_tilt, "test_mag_yaw_with_mpu_tilt",
+                        __LINE__);
 )

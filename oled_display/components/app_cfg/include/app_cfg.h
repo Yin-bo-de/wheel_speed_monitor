@@ -30,8 +30,23 @@
  * 带差跟手性。磁场模长偏离开机基准超过 DEV_PCT 就整拍跳过——电机和舵机
  * 电流造成的磁干扰比积分漂移更伤，宁可这拍不修。 */
 #define APP_CFG_ATT_MAG_FUSION 1
-#define APP_CFG_ATT_MAG_WEIGHT 0.03f
+#define APP_CFG_ATT_MAG_WEIGHT 0.01f /* 50ms 一拍约 5s 时间常数，只做慢修 */
 #define APP_CFG_ATT_MAG_DEV_PCT 20.0f
 #define APP_CFG_ATT_MAG_RETRY_MS 10000u /* 磁力计没接时的重试间隔 */
+
+/* ---------------- QMC5883P 安装方向映射 ----------------
+ * 现场模块相对 MPU6050 绕 X 轴翻转 180°（Y 朝后、Z 朝下），读出的磁场
+ * Y/Z 分量与板卡约定（X 右 / Y 前 / Z 上）反号；不映射会让磁航向与 MPU
+ * yaw 反号，磁力计慢修反而把 yaw 往反方向拖。重新安装传感器后按实际
+ * 方向改这三个 0/1 开关。 */
+#define APP_CFG_QMC_FLIP_X 0
+#define APP_CFG_QMC_FLIP_Y 1
+#define APP_CFG_QMC_FLIP_Z 1
+
+/* ---------------- 周期性调试日志 ----------------
+ * 周期打印：姿态解算结果（att）、S3 下行遥测摘要（rx）、C3 上行 IMU 帧（tx）。
+ * 单位 ms，0 = 关闭。三行合计约 400B/s；日志总量配额 768KiB，写满会删最旧
+ * 的整小时文件腾空间，新日志持续落盘（见 bench_log.c 的 LOG_QUOTA）。 */
+#define APP_CFG_LOG_PERIOD_MS 1000u
 
 #endif /* APP_CFG_H */

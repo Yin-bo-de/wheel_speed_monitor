@@ -26,6 +26,7 @@ extern "C" {
 
 #define TELEM_WHEEL_COUNT 4
 #define TELEM_DIFF_COUNT  2 /* 0 = 前差速，1 = 后差速 */
+#define TELEM_AUTO_COUNT  2 /* 自控舵机（云台）通道数：J10/J11 */
 
 /* 差速策略阶段，与车端 strategy_phase_name() 的字符串一一对应 */
 typedef enum {
@@ -36,7 +37,7 @@ typedef enum {
     TELEM_PHASE_LOCKED,       /* "locked"       锁定 */
 } telem_phase_t;
 
-/* 下行遥测帧里 OLED 需要的字段视图（车端帧字段多，这里只摘用得到的） */
+/* 下行遥测帧里 OLED 显示/日志用到的字段视图（车端帧字段多，这里只摘用得到的） */
 typedef struct {
     bool has_wheel;                        /* 本帧含 wheel_speed 块 */
     bool wheel_en[TELEM_WHEEL_COUNT];      /* 轮启用（en=false 视为无效轮） */
@@ -51,6 +52,11 @@ typedef struct {
     uint16_t diff_target_us[TELEM_DIFF_COUNT]; /* servos[i].target_us */
     uint16_t diff_unlock_us[TELEM_DIFF_COUNT]; /* servo cfg.unlock_us */
     uint16_t diff_lock_us[TELEM_DIFF_COUNT];   /* servo cfg.lock_us */
+    /* 自控舵机（云台）块 servo_auto：ch[i].target_us/cur_us/reached */
+    bool has_servo_auto;
+    uint16_t auto_target_us[TELEM_AUTO_COUNT];
+    float auto_cur_us[TELEM_AUTO_COUNT];
+    bool auto_reached[TELEM_AUTO_COUNT];
 } telem_frame_view_t;
 
 /* 解析车端 telem_render_frame() 输出的下行遥测帧。

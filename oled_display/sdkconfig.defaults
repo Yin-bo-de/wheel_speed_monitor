@@ -19,3 +19,9 @@ CONFIG_HTTPD_MAX_URI_HANDLERS=16
 
 # 业务配置（WiFi/轮径/断开阈值/姿态源/磁力计融合）不放 Kconfig，
 # 统一在 components/app_cfg/include/app_cfg.h 里改，改完直接 build。
+
+# esp_websocket_client 默认发送/接收共用一把递归锁：ws task 在阻塞读车端
+# 2KB 遥测帧时持锁，C3 的 50Hz IMU 上行会拿不到锁被丢帧（日志
+# "Could not lock ws-client within 10 timeout"），车端云台舵机跟着卡顿。
+# 打开独立 tx_lock，发送不再被接收阻塞。
+CONFIG_ESP_WS_CLIENT_SEPARATE_TX_LOCK=y

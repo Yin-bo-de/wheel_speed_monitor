@@ -92,3 +92,33 @@
 - 根因：QMC 路径有 `ATT_LP_ALPHA=0.35` + `ATT_ANGLE_ALPHA=0.4` 两层滤波，60°/s 转动时稳态滞后约 10°；转动中持续修正会把融合 yaw 往回拖成 10° 级滞后，停下后再慢慢爬回，表现为"不跟手 + 漂移"。
 - 做法：修正前要求角速度残差 <3dps 连续 300ms（等 QMC 滞后跟上），再检查磁航向与陀螺航向偏差 ≤8°（防止磁场干扰/解算跳分支），原有模长偏离 20% 门限保留；停稳后仍按 0.03/50ms 拉回残差。
 - 验证：逻辑审阅与单测通过；磁场干扰场景的实车效果待验证（真机若仍被磁环境带偏，把 `app_cfg.h` 的 `APP_CFG_ATT_MAG_FUSION` 置 0 即纯陀螺 + 停稳零偏跟踪）。
+
+### EXP-20261219-04 C3 连 S3 后 OLED 未连接 + S3 舵机回中：WS 客户端锁被 ws task 长期占住，OTA 重启后的 0~40s 日志在 b 文件
+- 模块/场景：C3 `oled_display`（esp_websocket_client 1.8.0）OTA 升级重启后连轮椅 `wheel-bench`。
+- 现象：日志 `Could not lock ws-client within 10 timeout` 每 ~100ms 刷屏（10=pdMS_TO_TICKS(100)，来自 `att_tx` 的 `feed_ws_send_text`），`Transport_poll` 在 100ms 发送超时后打 `poll timeout timeout_ms=100`、`Reconnect after 2000 ms`、`feedws: ws disconnected`；同时 `httpd accept (23)`=ENFILE（C3 LWIP_MAX_SOCKETS=10 耗尽）、MPU6050 I2C 读失败。
+- 根因：`esp_websocket_client` 的发送与 ws task 共用递归锁 `client->lock`；ws task 在 `esp_websocket_client_recv` 循环/重连/PING 里持锁做阻塞网络读（单次 `network_timeout_ms=5000`），半帧超时或流错位后会带着旧 `payload_len` 继续循环，锁被占几十秒；`att_tx` 100ms 拿不到锁就丢上行帧 → S3 `servo_auto_step` 超 `WHEEL_IMU_TIMEOUT_MS=1000` 回中立位；C3 `last_frame_ms` 不更新 → OLED 超 `disconnect_ms`（默认 2000ms）显示未连接。
+- 判读要点：日志里 uptime 从 275045 跳回 40682 是 `oledota` 上传完成 1169632B（= v0.7.0 bin 大小）后的正常重启，不是崩溃；重启后 0~40s 因浏览器未对时写进 `log_b<boot>_0.log`，日期文件里看不到。
+- 判读纠正：`ifx:1` 是 AP 接口（WIFI_IF_AP=1）；C3 日志 L188 的 `station: 7a:5b leave reason=8` 是连在 C3 softAP 上的浏览器掉线，不是 C3 STA 掉 S3；C3 的 STA（S3 侧 MAC `b8:1f:3f:fc:5f:5c`）在 60852 之后再没断过。
+- 待确认：75s 前触发 ws recv 卡住的源头；S3 日志 `log_b0105_000.log` 无墙钟且对不上本次 22:0x 会话（其中 `inactive timer` 静默约 300s 用 reason=4 踢 C3、`recv 104` 后 `WS frame is not properly masked`+`ws recv len failed: 259`、`ws recv body failed -1 (len=108..122)`、`Failed to send WS header/payload` 后仅 `ws_client_unregister` 不关 socket，可作为在正确 S3 日志里搜指纹的模板）。
+- 参考：logs/log_20261219_22.log L127-152、L178/186、L187-221、L247-259；logs/log_b0105_000.log；oled_display/managed_components/espressif__esp_websocket_client/esp_websocket_client.c；main/wheel_bench_main.c servo_auto_step。
+- 2027-01-01 处理：`oled_display/sdkconfig.defaults` 打开 `CONFIG_ESP_WS_CLIENT_SEPARATE_TX_LOCK=y`（发送走独立 tx_lock，不再被 ws task 的阻塞读占用）；`network_timeout_ms` 5000→2000；`att_tx` 改 `vTaskDelay` 不补发突发帧、优先级 4→6。日志里 `Could not lock ws-client within 10 timeout` 与 `tx ... (fail)` 应消失。
+
+### EXP-20270101-01 C3 QMC5883P 模块相对 MPU6050 绕 X 翻转 180°：磁航向与 MPU yaw 反号，磁力计慢修把 yaw 往反方向拖
+- 模块/场景：C3 `oled_display` 姿态链路，MPU6050 主源 + QMC5883P 磁力计慢修。
+- 现象：日志 `att` 行里用户右转时 MPU yaw 增大（如 -0.7→+20.2°），而同一时刻原始 `mag` 水平分量反向旋转（如 19°→0°），磁力计慢修把 yaw 往回拖；校准后转回原位 yaw 对不上。
+- 根因：现场 QMC 模块 Y 朝后、Z 朝下（绕 X 翻 180°），`qmc5883p_read` 直接把原始值当板卡 X 右/Y 前/Z 上使用；同时原 `mag_assist_step` 用单向量二自由度解算（倾斜时跳镜像分支），且 8° 硬门把大偏差永久跳过。
+- 做法：`app_cfg.h` 增加 `APP_CFG_QMC_FLIP_X/Y/Z`（当前 0/1/1），在 `qmc5883p_read` 统一映射回板卡坐标系；磁航向改由 `attitude_mag_yaw_deg(ref, mag, mpu_pitch, mpu_roll)` 用 MPU 倾角做补偿，慢修权重 0.03→0.01、最大偏差门限 8°→45°。
+- 验证：用 `log_20270101_10 3.log` 的 20 组 att/mag 做 24 种轴映射拟合，`diag(1,-1,-1)` 平均方向误差 5.6°（原样 22.1°）；`test_mag_yaw_with_mpu_tilt` 通过。
+
+### EXP-20270101-02 C3 yaw 漂移来自 100Hz 采样不同步、校准混入运动与加速度低通投影
+- 模块/场景：C3 `imu_fusion` + `mpu6050`，手动校准后转动再回原位 yaw 变化。
+- 根因：① MPU6050 输出 100Hz 与任务 10ms 读取异步，快转时周期性重复/漏读样本，积分角度累积误差；② 手动校准 3s 窗口不拒运动，运动被平均进零偏，且停稳零偏跟踪用 `|acc_norm-1.0|<0.06` 判静止，传感器比例偏差大时永远不跟踪；③ yaw 投影用原始加速度低通算 up，手部线性加速度把 up 带偏，陀螺 X/Y 大零偏漏进 yaw。
+- 做法：MPU6050 采样率改 200Hz（SMPLRT_DIV=4）；校准窗口检测到陀螺偏离均值 >1.5dps 或加速度偏离 >0.08g 就丢弃重计；`acc_norm_ref` 记校准基准并用于静止/加速度可信门控；up 改由融合 pitch/roll 计算；dt 超过 0.2s 夹到 0.2s 继续积分不丢整段；输出 roll 也相对校准零点。
+- 验证：`test_accel_scale_does_not_block_still_bias`、`test_calibration_restarts_on_motion`、`test_accel_correction_gated_on_linear_accel`、`test_large_dt_clamped_not_dropped` 通过（旧实现对应场景失败）。
+
+### EXP-20270101-03 远程日志刷盘游标用了 next 而非 next-1，每批永久跳一行且慢速闪存下反复 fsync
+- 模块/场景：C3 `oled_display/main/bench_log.c` 与车端 `main/bench_log.c` 的 `flush_once()`。
+- 现象：`log_20270101_10 3.log` 里 `att`/`tx`/`rx` 周期日志约一半缺行，且 att 时间戳相位不变（任务在跑，是日志管线丢行）。
+- 根因：`log_ring_copy_from` 返回的 `next` 是下一条将写入的 seq，不是本批最后一行的 seq；`s_flush_cursor = next` 让下一批从 `next+1` 开始，跳过 seq=next。文件写入慢时每轮循环都丢一行，还会把脏行切成小批反复 `fsync`。
+- 做法：两处都改为 `s_flush_cursor = next - 1;`（游标语义=最后消费的 seq，与空洞跳过路径 `oldest_seq-1` 一致）。
+- 验证：C3/S3 固件均编译通过；日志语义与 `log_core` 单测一致，待真机日志确认周期行不再缺。

@@ -48,10 +48,12 @@ static const char *TAG = "attlink";
 
 /* 磁力计慢修门控：角速度残差低于此值并连续保持 QUIET_HOLD_MS 才修正，
  * 等磁力计自身的低通滞后跟上，转动中不拖 yaw；修之前再核对磁航向与陀螺
- * 航向的偏差，超过 MAX_ERR_DEG 视为磁场干扰/解算异常，整拍跳过。 */
+ * 航向的偏差，超过 MAX_ERR_DEG 视为异常，整拍跳过。
+ * 磁航向用 attitude_mag_yaw_deg() 以 MPU 的俯仰/横滚做倾角补偿，不再用
+ * 单向量二自由度解算（倾斜时会跳镜像分支，且 QMC 模块装反时符号相反）。 */
 #define ATT_MAG_QUIET_DPS 3.0f
 #define ATT_MAG_QUIET_HOLD_MS 300
-#define ATT_MAG_MAX_ERR_DEG 8.0f
+#define ATT_MAG_MAX_ERR_DEG 45.0f
 
 /* 配置里只允许三选一，写错在编译期就报出来，别等上板才发现 */
 #if (APP_CFG_ATT_SOURCE != APP_CFG_ATT_SRC_MPU6050) && \
@@ -143,6 +145,30 @@ static const char *source_name(attitude_source_t s)
     default:
         return "none";
     }
+}
+
+/* 周期性打印姿态解算结果（yaw/pitch/roll + 陀螺/磁场原始量），周期见
+ * app_cfg.h 的 APP_CFG_LOG_PERIOD_MS。在采样任务里调用，取上一拍发布的快照，
+ * 传感器未就绪的 continue 路径也能照常打出（source=none/valid=0）。 */
+static void log_attitude_periodic(uint32_t t)
+{
+    static uint32_t last_ms;
+    if (APP_CFG_LOG_PERIOD_MS == 0 ||
+        (int32_t)(t - last_ms) < (int32_t)APP_CFG_LOG_PERIOD_MS) {
+        return;
+    }
+    last_ms = t;
+    attitude_snapshot_t s;
+    attitude_link_snapshot(&s);
+    ESP_LOGI(TAG,
+             "att src=%s yaw=%.1f pitch=%.1f roll=%.1f valid=%d cal=%d "
+             "gyro=[%.1f,%.1f,%.1f] bias=[%.1f,%.1f,%.1f] "
+             "mag=[%.1f,%.1f,%.1f]",
+             source_name(s.source), (double)s.yaw_deg, (double)s.pitch_deg,
+             (double)s.roll_deg, s.valid ? 1 : 0, s.calibrating ? 1 : 0,
+             (double)s.gyro_dps[0], (double)s.gyro_dps[1], (double)s.gyro_dps[2],
+             (double)s.gyro_bias[0], (double)s.gyro_bias[1], (double)s.gyro_bias[2],
+             (double)s.mag[0], (double)s.mag[1], (double)s.mag[2]);
 }
 
 static void snapshot_put(const attitude_snapshot_t *s)
@@ -447,15 +473,18 @@ static void mag_assist_step(uint32_t t, const reading_t *mpu_r)
     if (!mag_quiet_ok(t)) {
         return; /* 在转动或刚停下：磁力计的滞后会把 yaw 往回拖，不修 */
     }
+    /* MPU 提供倾角，磁场只解 yaw：避免单向量解算在倾斜时跳镜像分支 */
+    float mag_yaw = attitude_mag_yaw_deg(o.ref, o.mag, mpu_r->pitch_deg,
+                                         mpu_r->roll_deg);
     if (!s_off_valid) {
-        s_off_deg = wrap180(mpu_r->yaw_deg - o.yaw_deg);
+        s_off_deg = wrap180(mpu_r->yaw_deg - mag_yaw);
         s_off_valid = true;
         ESP_LOGI(TAG, "磁力计航向对齐：偏移 %.1f°", (double)s_off_deg);
     }
-    float heading = wrap180(o.yaw_deg + s_off_deg);
+    float heading = wrap180(mag_yaw + s_off_deg);
     float err = wrap180(heading - mpu_r->yaw_deg);
     if (fabsf(err) > ATT_MAG_MAX_ERR_DEG) {
-        return; /* 磁航向和陀螺航向差太多：磁干扰或解算跳分支，别把 yaw 带跑 */
+        return; /* 偏差过大：磁场干扰或安装/标定异常，别把 yaw 带跑 */
     }
     imu_fusion_set_heading(&s_mpu, heading, APP_CFG_ATT_MAG_WEIGHT);
 }
@@ -481,7 +510,20 @@ static void send_imu_frame(const attitude_snapshot_t *s, bool invert_yaw,
         return;
     }
     /* 没连上车端时直接丢：车端开机本来就是中立位，等连上再跟姿态 */
-    (void)feed_ws_send_text(json, (size_t)n);
+    esp_err_t e = feed_ws_send_text(json, (size_t)n);
+
+    /* 周期性打印实际发出的 IMU 帧与发送结果（ok/no_ws/fail）：与 att 日志
+     * 同周期，便于对照“算出来的姿态”和“发出去的帧” */
+    static uint32_t last_tx_log_ms;
+    if (APP_CFG_LOG_PERIOD_MS > 0) {
+        uint32_t now = now_ms();
+        if ((int32_t)(now - last_tx_log_ms) >= (int32_t)APP_CFG_LOG_PERIOD_MS) {
+            last_tx_log_ms = now;
+            ESP_LOGI(TAG, "tx %s (%s)", json,
+                     e == ESP_OK ? "ok"
+                                 : (e == ESP_ERR_INVALID_STATE ? "no_ws" : "fail"));
+        }
+    }
 }
 
 static void publish_snapshot(uint32_t t, const reading_t *r, attitude_source_t src,
@@ -543,6 +585,7 @@ static void attitude_task(void *arg)
     for (;;) {
         vTaskDelayUntil(&last, pdMS_TO_TICKS(ATTITUDE_LINK_PERIOD_MS));
         uint32_t t = now_ms();
+        log_attitude_periodic(t);
 
         if (!s_sensor_ok) {
             if (t >= s_next_retry_ms) {
@@ -674,13 +717,14 @@ static void attitude_task(void *arg)
     }
 }
 
-/* 姿态上行任务：与采样解耦，链路阻塞最多拖慢/丢掉几帧上行，不影响 100Hz 积分 */
+/* 姿态上行任务：与采样解耦，链路阻塞最多拖慢/丢掉几帧上行，不影响 100Hz 积分。
+ * 用 vTaskDelay 而不是 vTaskDelayUntil：发送被阻塞超过一拍时不补发突发帧，
+ * 避免车端舵机在链路恢复瞬间被一串旧帧推着跳。 */
 static void attitude_tx_task(void *arg)
 {
     (void)arg;
-    TickType_t last = xTaskGetTickCount();
     for (;;) {
-        vTaskDelayUntil(&last, pdMS_TO_TICKS(ATT_TX_PERIOD_MS));
+        vTaskDelay(pdMS_TO_TICKS(ATT_TX_PERIOD_MS));
         attitude_snapshot_t s;
         bool inv_yaw, inv_pitch;
         xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -705,8 +749,10 @@ esp_err_t attitude_link_start(void)
     if (xTaskCreate(attitude_task, "attitude", 4096, NULL, 5, NULL) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
-    /* 3072：只做 JSON 格式化 + WS 发送，不碰 I2C/融合 */
-    if (xTaskCreate(attitude_tx_task, "att_tx", 3072, NULL, 4, NULL) != pdPASS) {
+    /* 3072：只做 JSON 格式化 + WS 发送，不碰 I2C/融合。
+     * 优先级 6：高于 httpd/ws(5) 与显示(4)，网页 10Hz 轮询/日志请求不拖
+     * 50Hz IMU 上行节拍；发送阻塞时它会主动让出 CPU。 */
+    if (xTaskCreate(attitude_tx_task, "att_tx", 3072, NULL, 6, NULL) != pdPASS) {
         ESP_LOGW(TAG, "att_tx task create failed, IMU uplink disabled");
     }
     return ESP_OK;

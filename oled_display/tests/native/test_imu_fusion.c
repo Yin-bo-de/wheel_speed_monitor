@@ -252,6 +252,95 @@ static void test_motion_not_absorbed_as_bias(void)
     TEST_ASSERT_FLOAT_WITHIN(0.05f, 0.0f, out.gyro_bias[2]);
 }
 
+/* 加速度计比例偏 10% 时，静止检测应拿校准基准比较，仍能跟踪零偏 */
+static void test_accel_scale_does_not_block_still_bias(void)
+{
+    imu_fusion_t f;
+    uint32_t t = 0;
+    imu_fusion_init(&f, t, 3000);
+    imu_fusion_out_t out;
+    const float accel[3] = {0.0f, 0.0f, 0.9f};
+    calibrate_100hz(&f, &t, accel, &out);
+
+    float gyro[3] = {0.0f, 0.0f, 0.6f};
+    for (int i = 0; i < 1000; i++) {
+        imu_fusion_update(&f, t, gyro, accel, &out);
+        t += 10;
+    }
+    TEST_ASSERT_FLOAT_WITHIN(0.08f, 0.6f, out.gyro_bias[2]);
+    TEST_ASSERT_TRUE(fabsf(out.yaw_deg) < 3.0f);
+}
+
+/* 校准窗口内有人为转动：丢弃已采样本重新计时，不能把运动平均进零偏 */
+static void test_calibration_restarts_on_motion(void)
+{
+    imu_fusion_t f;
+    uint32_t t = 0;
+    imu_fusion_init(&f, t, 3000);
+    imu_fusion_out_t out;
+    float zero[3] = {0.0f, 0.0f, 0.0f};
+
+    for (int i = 0; i < 100; i++) { /* 1s 静止 */
+        imu_fusion_update(&f, t, zero, LEVEL, &out);
+        t += 10;
+    }
+    float spin[3] = {0.0f, 0.0f, -30.0f};
+    for (int i = 0; i < 100; i++) { /* 1s 转动：窗口应反复重置 */
+        imu_fusion_update(&f, t, spin, LEVEL, &out);
+        t += 10;
+        TEST_ASSERT_TRUE(out.calibrating);
+    }
+    for (int i = 0; i < 301; i++) { /* 转完停稳 3s 才应完成 */
+        imu_fusion_update(&f, t, zero, LEVEL, &out);
+        t += 10;
+    }
+    TEST_ASSERT_FALSE(out.calibrating);
+    TEST_ASSERT_TRUE(out.valid);
+    TEST_ASSERT_FLOAT_WITHIN(0.05f, 0.0f, out.gyro_bias[2]);
+}
+
+/* 线性加速度（模长偏离校准基准）不修俯仰，避免手部晃动把错误重力灌进 yaw */
+static void test_accel_correction_gated_on_linear_accel(void)
+{
+    imu_fusion_t f;
+    uint32_t t = 0;
+    imu_fusion_init(&f, t, 3000);
+    imu_fusion_out_t out;
+    calibrate_100hz(&f, &t, LEVEL, &out);
+
+    float zero[3] = {0.0f, 0.0f, 0.0f};
+    float accel[3];
+    accel_for_pitch(20.0f, accel);
+    float shaken[3] = {accel[0] * 1.3f, accel[1] * 1.3f, accel[2] * 1.3f};
+    for (int i = 0; i < 100; i++) { /* 1s 1.3g 方向偏 20° */
+        imu_fusion_update(&f, t, zero, shaken, &out);
+        t += 10;
+    }
+    TEST_ASSERT_FLOAT_WITHIN(1.0f, 0.0f, out.pitch_deg);
+    TEST_ASSERT_FLOAT_WITHIN(0.5f, 0.0f, out.yaw_deg);
+
+    for (int i = 0; i < 100; i++) { /* 恢复 1g：正常重力修正应生效 */
+        imu_fusion_update(&f, t, zero, accel, &out);
+        t += 10;
+    }
+    TEST_ASSERT_FLOAT_WITHIN(1.5f, 20.0f, out.pitch_deg);
+}
+
+/* 任务被拖住 >200ms：用上限 0.2s 的最新样本积分，不把整段转动丢掉 */
+static void test_large_dt_clamped_not_dropped(void)
+{
+    imu_fusion_t f;
+    uint32_t t = 0;
+    imu_fusion_init(&f, t, 3000);
+    imu_fusion_out_t out;
+    calibrate_100hz(&f, &t, LEVEL, &out);
+
+    float gyro[3] = {0.0f, 0.0f, -90.0f};
+    t += 500; /* 模拟任务被阻塞 500ms */
+    imu_fusion_update(&f, t, gyro, LEVEL, &out);
+    TEST_ASSERT_FLOAT_WITHIN(1.5f, 18.0f, out.yaw_deg);
+}
+
 NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_calibration_zeros_and_bias,
                         "test_calibration_zeros_and_bias", __LINE__);
@@ -270,4 +359,12 @@ NATIVE_TEST_MAIN(
                         __LINE__);
     UnityDefaultTestRun(test_motion_not_absorbed_as_bias,
                         "test_motion_not_absorbed_as_bias", __LINE__);
+    UnityDefaultTestRun(test_accel_scale_does_not_block_still_bias,
+                        "test_accel_scale_does_not_block_still_bias", __LINE__);
+    UnityDefaultTestRun(test_calibration_restarts_on_motion,
+                        "test_calibration_restarts_on_motion", __LINE__);
+    UnityDefaultTestRun(test_accel_correction_gated_on_linear_accel,
+                        "test_accel_correction_gated_on_linear_accel", __LINE__);
+    UnityDefaultTestRun(test_large_dt_clamped_not_dropped,
+                        "test_large_dt_clamped_not_dropped", __LINE__);
 )

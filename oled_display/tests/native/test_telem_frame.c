@@ -88,6 +88,28 @@ static void test_parse_servo_cmd_detents(void)
     TEST_ASSERT_EQUAL_UINT16(1900, v.diff_lock_us[1]);
 }
 
+static void test_parse_servo_auto(void)
+{
+    static const char *frame =
+        "{\"type\":\"telemetry\",\"seq\":4,\"t\":0,\"collectors\":["
+        "{\"type\":\"servo_auto\",\"src\":\"ledc\",\"sim\":false,\"ch\":["
+        "{\"i\":0,\"invert\":false,\"neutral_us\":1500,\"target_us\":1900,"
+        "\"cur_us\":1850.5,\"reached\":false},"
+        "{\"i\":1,\"invert\":true,\"neutral_us\":1500,\"target_us\":1100,"
+        "\"cur_us\":1100.0,\"reached\":true}]}]}";
+    telem_frame_view_t v;
+    TEST_ASSERT_TRUE(telem_frame_parse(frame, strlen(frame), &v));
+    TEST_ASSERT_TRUE(v.has_servo_auto);
+    TEST_ASSERT_FALSE(v.has_wheel);
+    TEST_ASSERT_FALSE(v.has_mode);
+    TEST_ASSERT_EQUAL_UINT16(1900, v.auto_target_us[0]);
+    TEST_ASSERT_FLOAT_WITHIN(0.1f, 1850.5f, v.auto_cur_us[0]);
+    TEST_ASSERT_FALSE(v.auto_reached[0]);
+    TEST_ASSERT_EQUAL_UINT16(1100, v.auto_target_us[1]);
+    TEST_ASSERT_FLOAT_WITHIN(0.1f, 1100.0f, v.auto_cur_us[1]);
+    TEST_ASSERT_TRUE(v.auto_reached[1]);
+}
+
 static void test_parse_wheel_only(void)
 {
     static const char *frame =
@@ -183,6 +205,7 @@ static void test_parse_imu_rejects_unknown(void)
 NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_parse_full_frame, "test_parse_full_frame", __LINE__);
     UnityDefaultTestRun(test_parse_servo_cmd_detents, "test_parse_servo_cmd_detents", __LINE__);
+    UnityDefaultTestRun(test_parse_servo_auto, "test_parse_servo_auto", __LINE__);
     UnityDefaultTestRun(test_parse_wheel_only, "test_parse_wheel_only", __LINE__);
     UnityDefaultTestRun(test_parse_tolerates_new_fields, "test_parse_tolerates_new_fields", __LINE__);
     UnityDefaultTestRun(test_parse_bad_input, "test_parse_bad_input", __LINE__);

@@ -146,6 +146,48 @@ static void solve_angles(const float m0_in[ATTITUDE_AXIS_COUNT],
     *pitch_rad = p;
 }
 
+/* 用已知俯仰/横滚把参考磁场转到"当前机身系若 yaw=0"的预测方向，再取
+ * 预测方向与实测方向的水平夹角作为 yaw。模型与单测一致：
+ *   m = R_z(yaw) · R_x(pitch) · R_y(-roll) · m0
+ * 这样只需 MPU 提供相对校准姿态的 pitch/roll，磁场不再解俯仰，倾斜时也
+ * 不会跳镜像分支。 */
+float attitude_mag_yaw_deg(const float ref[ATTITUDE_AXIS_COUNT],
+                           const float mag[ATTITUDE_AXIS_COUNT],
+                           float pitch_deg, float roll_deg)
+{
+    if (ref == NULL || mag == NULL) {
+        return 0.0f;
+    }
+    float m0[ATTITUDE_AXIS_COUNT];
+    float m[ATTITUDE_AXIS_COUNT];
+    memcpy(m0, ref, sizeof(m0));
+    memcpy(m, mag, sizeof(m));
+    if (!normalize(m0) || !normalize(m)) {
+        return 0.0f;
+    }
+
+    float p = pitch_deg * (ATT_PI / 180.0f);
+    float r = roll_deg * (ATT_PI / 180.0f);
+    float cr = cosf(r);
+    float sr = sinf(r);
+    float cp = cosf(p);
+    float sp = sinf(p);
+
+    /* v = R_x(pitch) · R_y(-roll) · m0 */
+    float x1 = cr * m0[0] - sr * m0[2];
+    float y1 = m0[1];
+    float z1 = sr * m0[0] + cr * m0[2];
+    float vx = x1;
+    float vy = cp * y1 - sp * z1;
+
+    float cross = vx * m[1] - vy * m[0];
+    float dot = vx * m[0] + vy * m[1];
+    if (fabsf(cross) + fabsf(dot) < ATT_MIN_NORM2) {
+        return 0.0f;
+    }
+    return atan2f(cross, dot) * ATT_DEG;
+}
+
 void attitude_begin_calib(attitude_t *a, uint32_t now_ms)
 {
     if (a == NULL) {
