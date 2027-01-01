@@ -19,11 +19,13 @@ static const char *TAG = "mpu6050";
 #define REG_PWR_MGMT_2 0x6C
 #define REG_WHO_AM_I 0x75
 
-/* ±500°/s，±4g，DLPF 44Hz，100Hz 输出 */
+/* ±500°/s，±4g，DLPF 44Hz。输出 200Hz：姿态任务 10ms 读一次，传感器
+ * 5ms 出一次新样本，保证每次读到的都是新样本；如果仍是 100Hz，任务和
+ * 传感器时钟不同步会周期性重复读/漏读，转动时积分角度会累积误差。 */
 #define GYRO_CONFIG_VAL 0x08
 #define ACCEL_CONFIG_VAL 0x08
 #define CONFIG_VAL 0x03
-#define SMPLRT_DIV_VAL 9
+#define SMPLRT_DIV_VAL 4 /* 1kHz / (1+4) = 200Hz */
 
 static i2c_master_dev_handle_t s_dev;
 static uint8_t s_addr;
@@ -114,7 +116,7 @@ esp_err_t mpu6050_init(void)
     vTaskDelay(pdMS_TO_TICKS(20));
 
     s_inited = true;
-    ESP_LOGI(TAG, "MPU6050 ready addr=0x%02X ±500dps ±4g", s_addr);
+    ESP_LOGI(TAG, "MPU6050 ready addr=0x%02X ±500dps ±4g 200Hz", s_addr);
     return ESP_OK;
 }
 

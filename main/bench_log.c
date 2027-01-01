@@ -399,7 +399,10 @@ static void flush_once(void)
             for (size_t i = 0; i < n; i++) {
                 bytes += (size_t)snap[i].len + 1; /* 落盘每行补 '\n' */
             }
-            s_flush_cursor = next;
+            /* 游标停在本批实际写出的最后一行（snap[n-1].seq）。不能写 next：
+             * next 是环的 next_seq，未一次拷完（n==cap）时会跳过剩余行；
+             * 即使 n<cap，写 next 也会跳过下一条新行 seq=next。 */
+            s_flush_cursor = snap[n - 1].seq;
             s_dirty = (s_dirty > bytes) ? s_dirty - bytes : 0;
         }
         xSemaphoreGive(s_lock);

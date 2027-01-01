@@ -62,4 +62,12 @@ void attitude_begin_calib(attitude_t *a, uint32_t now_ms);
 bool attitude_update(attitude_t *a, uint32_t now_ms,
                      const float mag[ATTITUDE_AXIS_COUNT], attitude_out_t *out);
 
+/* 已知俯仰/横滚（相对校准姿态，度，+pitch 前倾 / +roll 右侧下沉）时，
+ * 用校准参考磁场 ref 和当前磁场 mag 直接算相对航向（+ = 右转）。
+ * MPU 主源做磁力计慢修时用它替代单向量二自由度解算：俯仰/横滚由 MPU
+ * 提供，磁场只解 yaw，消除单向量俯仰/镜像分支在倾斜时的跳变。 */
+float attitude_mag_yaw_deg(const float ref[ATTITUDE_AXIS_COUNT],
+                           const float mag[ATTITUDE_AXIS_COUNT],
+                           float pitch_deg, float roll_deg);
+
 #endif /* ATTITUDE_H */

@@ -1,6 +1,7 @@
 /* qmc5883p 实现：见头文件注释。 */
 #include "qmc5883p.h"
 
+#include "app_cfg.h"
 #include "driver/i2c_master.h"
 #include "esp_check.h"
 #include "esp_log.h"
@@ -109,5 +110,15 @@ esp_err_t qmc5883p_read(int16_t mag[3])
     mag[0] = (int16_t)((d[1] << 8) | d[0]);
     mag[1] = (int16_t)((d[3] << 8) | d[2]);
     mag[2] = (int16_t)((d[5] << 8) | d[4]);
+    /* 模块安装方向映射回板卡 X 右 / Y 前 / Z 上坐标系，详见 app_cfg.h */
+#if APP_CFG_QMC_FLIP_X
+    mag[0] = (int16_t)-mag[0];
+#endif
+#if APP_CFG_QMC_FLIP_Y
+    mag[1] = (int16_t)-mag[1];
+#endif
+#if APP_CFG_QMC_FLIP_Z
+    mag[2] = (int16_t)-mag[2];
+#endif
     return ESP_OK;
 }

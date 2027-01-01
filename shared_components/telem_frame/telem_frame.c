@@ -354,6 +354,46 @@ static void parse_servo_block(const char *blk, const char *blk_end,
     out->has_servo_cmd = true;
 }
 
+/* servo_auto 块：{"type":"servo_auto","src":"sim","sim":true,"ch":[{"i":0,
+ * "invert":false,"neutral_us":1500,"target_us":1500,"cur_us":1500.0,
+ * "reached":true}, ...]} —— 云台两路自控舵机，供日志观测 */
+static void parse_servo_auto_block(const char *blk, const char *blk_end,
+                                   telem_frame_view_t *out)
+{
+    const char *arr = find_key(blk, blk_end, "ch");
+    arr_walk_t w;
+    if (!arr_walk_init(&w, arr, blk_end)) {
+        return;
+    }
+    const char *el, *el_end;
+    while (arr_walk_next(&w, &el, &el_end)) {
+        double idx = -1;
+        const char *v = find_key(el, el_end, "i");
+        if (v != NULL) {
+            (void)get_number(v, &idx);
+        }
+        if (idx < 0 || idx >= TELEM_AUTO_COUNT) {
+            continue;
+        }
+        int i = (int)idx;
+        double d;
+        v = find_key(el, el_end, "target_us");
+        if (v != NULL && get_number(v, &d)) {
+            out->auto_target_us[i] = (uint16_t)d;
+        }
+        v = find_key(el, el_end, "cur_us");
+        if (v != NULL && get_number(v, &d)) {
+            out->auto_cur_us[i] = (float)d;
+        }
+        bool b;
+        v = find_key(el, el_end, "reached");
+        if (v != NULL && get_bool(v, &b)) {
+            out->auto_reached[i] = b;
+        }
+    }
+    out->has_servo_auto = true;
+}
+
 /* ---- 二期：C3 → 车端 IMU 姿态帧 ----
  * 字段由 C3 的 attitude_link 序列化，见 telem_frame.h 的符号约定。 */
 bool telem_imu_parse(const char *json, size_t len, telem_imu_view_t *out)
@@ -445,7 +485,9 @@ bool telem_frame_parse(const char *json, size_t len, telem_frame_view_t *out)
             parse_wheel_block(el, el_end, out);
         } else if (str_eq(v, el_end, "servo")) {
             parse_servo_block(el, el_end, out);
+        } else if (str_eq(v, el_end, "servo_auto")) {
+            parse_servo_auto_block(el, el_end, out);
         }
     }
-    return out->has_wheel || out->has_mode;
+    return out->has_wheel || out->has_mode || out->has_servo_auto;
 }

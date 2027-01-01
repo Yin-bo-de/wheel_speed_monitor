@@ -1,8 +1,10 @@
 /* feed_ws 实现：见头文件注释。 */
 #include "feed_ws.h"
 
+#include <stdio.h>
 #include <string.h>
 
+#include "app_cfg.h"
 #include "esp_check.h"
 #include "esp_event.h"
 #include "esp_log.h"
@@ -48,6 +50,58 @@ esp_err_t feed_ws_send_text(const char *text, size_t len)
     return sent < 0 ? ESP_FAIL : ESP_OK;
 }
 
+static const char *phase_name(telem_phase_t p)
+{
+    switch (p) {
+    case TELEM_PHASE_IDLE:
+        return "idle";
+    case TELEM_PHASE_PENDING_SYNC:
+        return "pend";
+    case TELEM_PHASE_PROBE:
+        return "probe";
+    case TELEM_PHASE_LOCKED:
+        return "lock";
+    default:
+        return "unk";
+    }
+}
+
+/* 周期性打印 S3 下行遥测摘要（周期见 app_cfg.h 的 APP_CFG_LOG_PERIOD_MS）。
+ * 完整遥测帧约 2KB，日志单行上限 224B 放不下，这里只打 C3 关心的字段：
+ * 四轮 rpm/使能、差速模式与两路差速目标，以及两路自控舵机（云台）
+ * 目标/当前脉宽和到位标志。 */
+static void log_rx_frame(const telem_frame_view_t *v)
+{
+    static uint32_t last_ms;
+    if (APP_CFG_LOG_PERIOD_MS == 0) {
+        return;
+    }
+    uint32_t now = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+    if ((int32_t)(now - last_ms) < (int32_t)APP_CFG_LOG_PERIOD_MS) {
+        return;
+    }
+    last_ms = now;
+
+    char auto_s[48] = "none";
+    if (v->has_servo_auto) {
+        snprintf(auto_s, sizeof(auto_s), "%u/%.0f/%d,%u/%.0f/%d",
+                 (unsigned)v->auto_target_us[0], (double)v->auto_cur_us[0],
+                 v->auto_reached[0] ? 1 : 0,
+                 (unsigned)v->auto_target_us[1], (double)v->auto_cur_us[1],
+                 v->auto_reached[1] ? 1 : 0);
+    }
+    const char *mode = v->has_mode ? (v->mode_auto ? "auto" : "manual") : "none";
+    ESP_LOGI(TAG,
+             "rx wheel=[%.1f,%.1f,%.1f,%.1f] en=[%d,%d,%d,%d] mode=%s "
+             "diff=[%s:%u,%s:%u] auto=[%s]",
+             (double)v->wheel_rpm[0], (double)v->wheel_rpm[1],
+             (double)v->wheel_rpm[2], (double)v->wheel_rpm[3],
+             v->wheel_en[0] ? 1 : 0, v->wheel_en[1] ? 1 : 0,
+             v->wheel_en[2] ? 1 : 0, v->wheel_en[3] ? 1 : 0, mode,
+             phase_name(v->phase[0]), (unsigned)v->diff_target_us[0],
+             phase_name(v->phase[1]), (unsigned)v->diff_target_us[1], auto_s);
+}
+
 static void ws_event_handler(void *arg, esp_event_base_t base,
                              int32_t id, void *data)
 {
@@ -81,6 +135,7 @@ static void ws_event_handler(void *arg, esp_event_base_t base,
             st.view = view;
             st.last_frame_ms =
                 (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+            log_rx_frame(&view);
         }
         break;
     }
@@ -116,7 +171,9 @@ static void feed_task(void *arg)
         .buffer_size = 4096,
         .task_stack = 6144,
         .reconnect_timeout_ms = 2000, /* 车端重启/OTA 后自动重连自愈 */
-        .network_timeout_ms = 5000,
+        /* 2s：半帧阻塞读最多把 ws task 卡这么久；5s 会让重连/状态机在弱网
+         * 下长时间不响应，且 C3 单核上看起来像整体卡顿 */
+        .network_timeout_ms = 2000,
     };
     s_client = esp_websocket_client_init(&cc);
     if (s_client == NULL) {

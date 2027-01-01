@@ -24,6 +24,41 @@ static void test_defaults(void)
     TEST_ASSERT_EQUAL_UINT32(2000, c.disconnect_ms);
     TEST_ASSERT_EQUAL_STRING("", c.server_uri);
     TEST_ASSERT_FLOAT_WITHIN(0.01f, 66.0f, dev_cfg_diam_mm(&c));
+    TEST_ASSERT_FALSE(c.att_invert_yaw);
+    TEST_ASSERT_FALSE(c.att_invert_pitch);
+}
+
+static void test_invert_dir(void)
+{
+    float yaw, pitch;
+
+    /* 都不反转 */
+    yaw = 12.5f;
+    pitch = -7.25f;
+    dev_cfg_invert_dir(false, false, &yaw, &pitch);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 12.5f, yaw);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, -7.25f, pitch);
+
+    /* 仅 yaw 反转 */
+    yaw = 12.5f;
+    pitch = -7.25f;
+    dev_cfg_invert_dir(true, false, &yaw, &pitch);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, -12.5f, yaw);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, -7.25f, pitch);
+
+    /* 仅 pitch 反转 */
+    yaw = 12.5f;
+    pitch = -7.25f;
+    dev_cfg_invert_dir(false, true, &yaw, &pitch);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 12.5f, yaw);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 7.25f, pitch);
+
+    /* 都反转 */
+    yaw = 12.5f;
+    pitch = -7.25f;
+    dev_cfg_invert_dir(true, true, &yaw, &pitch);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, -12.5f, yaw);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 7.25f, pitch);
 }
 
 static void test_valid_config(void)
@@ -80,4 +115,5 @@ NATIVE_TEST_MAIN(
     UnityDefaultTestRun(test_range_checks, "test_range_checks", __LINE__);
     UnityDefaultTestRun(test_uri_scheme, "test_uri_scheme", __LINE__);
     UnityDefaultTestRun(test_rejects_ctrl_chars, "test_rejects_ctrl_chars", __LINE__);
+    UnityDefaultTestRun(test_invert_dir, "test_invert_dir", __LINE__);
 )

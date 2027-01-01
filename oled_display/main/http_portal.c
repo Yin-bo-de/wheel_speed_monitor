@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "attitude_link.h"
+#include "bench_log.h"
 #include "cJSON.h"
 #include "dev_cfg_store.h"
 #include "esp_app_desc.h"
@@ -143,11 +144,17 @@ static esp_err_t handle_attitude(httpd_req_t *req)
         state = st.calibrating ? "calibrating" : (st.valid ? "ready" : "waiting");
     }
 
+    bool inv_yaw = false;
+    bool inv_pitch = false;
+    attitude_link_get_invert(&inv_yaw, &inv_pitch);
+
     cJSON *root = cJSON_CreateObject();
     if (root == NULL) {
         return ESP_ERR_NO_MEM;
     }
     cJSON_AddBoolToObject(root, "ok", true);
+    cJSON_AddBoolToObject(root, "invert_yaw", inv_yaw);
+    cJSON_AddBoolToObject(root, "invert_pitch", inv_pitch);
     cJSON_AddStringToObject(root, "state", state);
     cJSON_AddStringToObject(root, "source", attitude_source_name(st.source));
     cJSON_AddBoolToObject(root, "mag_fusion", st.mag_fusion);
@@ -196,6 +203,61 @@ static esp_err_t handle_calibrate(httpd_req_t *req)
     cJSON_AddBoolToObject(root, "ok", true);
     cJSON_AddNumberToObject(root, "calib_ms", ATTITUDE_LINK_CALIB_MS);
     return send_json(req, root);
+}
+
+static esp_err_t handle_attitude_invert(httpd_req_t *req)
+{
+    char body[128];
+    int total = httpd_req_recv(req, body, sizeof(body) - 1);
+    if (total <= 0) {
+        return send_error(req, "400 Bad Request", "body required");
+    }
+    body[total] = '\0';
+
+    cJSON *root = cJSON_Parse(body);
+    if (root == NULL) {
+        return send_error(req, "400 Bad Request", "bad json");
+    }
+    cJSON *jy = cJSON_GetObjectItemCaseSensitive(root, "yaw");
+    cJSON *jp = cJSON_GetObjectItemCaseSensitive(root, "pitch");
+    if (jy == NULL && jp == NULL) {
+        cJSON_Delete(root);
+        return send_error(req, "400 Bad Request", "yaw or pitch required");
+    }
+    if (jy != NULL && !cJSON_IsBool(jy)) {
+        cJSON_Delete(root);
+        return send_error(req, "400 Bad Request", "yaw must be bool");
+    }
+    if (jp != NULL && !cJSON_IsBool(jp)) {
+        cJSON_Delete(root);
+        return send_error(req, "400 Bad Request", "pitch must be bool");
+    }
+
+    dev_cfg_t next = s_cfg;
+    if (jy != NULL) {
+        next.att_invert_yaw = cJSON_IsTrue(jy);
+    }
+    if (jp != NULL) {
+        next.att_invert_pitch = cJSON_IsTrue(jp);
+    }
+    cJSON_Delete(root);
+
+    if (dev_cfg_store_save(&next) != ESP_OK) {
+        return send_error(req, "500 Internal Server Error", "nvs save failed");
+    }
+    s_cfg = next;
+    attitude_link_set_invert(next.att_invert_yaw, next.att_invert_pitch);
+    ESP_LOGI(TAG, "姿态方向反转 yaw=%d pitch=%d",
+             next.att_invert_yaw ? 1 : 0, next.att_invert_pitch ? 1 : 0);
+
+    cJSON *resp = cJSON_CreateObject();
+    if (resp == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    cJSON_AddBoolToObject(resp, "ok", true);
+    cJSON_AddBoolToObject(resp, "invert_yaw", next.att_invert_yaw);
+    cJSON_AddBoolToObject(resp, "invert_pitch", next.att_invert_pitch);
+    return send_json(req, resp);
 }
 
 static esp_err_t handle_cfg_get(httpd_req_t *req)
@@ -286,8 +348,8 @@ esp_err_t http_portal_start(const dev_cfg_t *cfg)
     s_cfg = *cfg;
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    /* 端点：页面 1 + 配置 2 + OTA 3 + 姿态 2 = 8，扩到 12 留余量 */
-    config.max_uri_handlers = 12;
+    /* 端点：页面 1 + 配置 2 + OTA 3 + 姿态 3 + 日志 4 = 13，扩到 16 留余量 */
+    config.max_uri_handlers = 16;
     /* OTA 上传处理链（esp_ota_write + cJSON 应答）都在 httpd 任务里跑，
      * 默认栈 4096 太紧，车端实践 8192 */
     config.stack_size = 8192;
@@ -318,7 +380,12 @@ esp_err_t http_portal_start(const dev_cfg_t *cfg)
     uri.method = HTTP_POST;
     uri.handler = handle_calibrate;
     ESP_RETURN_ON_ERROR(httpd_register_uri_handler(hd, &uri), TAG, "calib uri");
+    uri.uri = "/api/attitude/invert";
+    uri.method = HTTP_POST;
+    uri.handler = handle_attitude_invert;
+    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(hd, &uri), TAG, "invert uri");
     ESP_RETURN_ON_ERROR(ota_portal_register(hd), TAG, "ota uris");
+    ESP_RETURN_ON_ERROR(bench_log_start(hd), TAG, "log uris");
 
     /* httpd 就绪 = 新固件可用，确认后 bootloader 不再回滚 */
     ota_portal_mark_valid();

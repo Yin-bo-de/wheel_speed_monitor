@@ -16,11 +16,19 @@
   .hint { font-size: 12px; color: #86868b; margin-top: 2px; }
   button { margin-top: 14px; padding: 10px 18px; font-size: 15px; border: 0; border-radius: 8px; background: #0071e3; color: #fff; }
   button.gray { background: #86868b; }
+  button.inv-on { background: #1a7f37; }
   button:disabled { opacity: .5; }
   progress { width: 100%; margin-top: 10px; }
   .msg { font-size: 13px; margin-top: 8px; min-height: 18px; }
   .ok { color: #1a7f37; }
   .err { color: #c0392b; }
+  /* 控制台 / 日志 tab：吸顶固定，滚动中也能快速切回 */
+  .tabs { position: sticky; top: 0; z-index: 20; display: flex; gap: 6px;
+          padding: 10px 16px; margin: 0 -16px 12px; background: #f5f5f7; }
+  .tabs button { flex: 1; margin: 0; padding: 9px 12px; font-size: 14px;
+                 background: #e8e8ed; color: #1d1d1f; }
+  .tabs button.active { background: #0071e3; color: #fff; }
+  [hidden] { display: none !important; }
   .tag { display: inline-block; font-size: 12px; font-weight: 500; padding: 2px 9px;
          border-radius: 999px; background: #e8e8ed; color: #3a3a3c; margin-left: 6px;
          vertical-align: middle; }
@@ -38,12 +46,36 @@
   .bar { height: 8px; background: #e8e8ed; border-radius: 999px; overflow: hidden;
          margin-top: 10px; }
   .bar > div { height: 100%; width: 0; background: #0071e3; transition: width .15s linear; }
+  /* ---- 日志 ---- */
+  .log-tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; font-size: 13px; }
+  .log-tools label { display: flex; align-items: center; gap: 4px; margin: 0; font-size: 13px; color: #3a3a3c; }
+  .log-tools input[type=checkbox] { width: auto; padding: 0; margin: 0; }
+  .log-tools input[type=text] { width: auto; flex: 1 1 150px; min-width: 0; padding: 7px 9px;
+    font-size: 14px; border: 1px solid #d2d2d7; border-radius: 8px; }
+  .log-tools select { width: auto; flex: 1 1 220px; min-width: 0; padding: 7px 9px; font-size: 13px;
+    border: 1px solid #d2d2d7; border-radius: 8px; background: #fff; color: #1d1d1f; }
+  .log-tools button { margin-top: 0; padding: 9px 14px; font-size: 13px; }
+  .log-view { background: #f5f5f7; border: 1px solid #e0e0e5; border-radius: 8px; margin-top: 8px;
+    padding: 6px 8px; height: 320px; overflow: auto; font-family: ui-monospace, Menlo, Consolas, monospace;
+    font-size: 11px; line-height: 1.45; white-space: pre-wrap; word-break: break-all; }
+  .log-view .log-gap { color: #86868b; font-style: italic; }
+  /* E 红、W 橙，I/D 保持原样：E/W 是排查时第一眼要找的行 */
+  .log-view .log-lvl-e { color: #c0392b; }
+  .log-view .log-lvl-w { color: #a05a00; }
+  .log-view .log-lvl-d { color: #86868b; }
+  .log-view .log-hit { background: #fff3b0; border-radius: 2px; }
+  .log-view .log-hit.cur { background: #ffd54f; }
 </style>
 </head>
 <body>
 <h1>OLED 轮速显示屏</h1>
 
-<section>
+<div class="tabs" role="tablist">
+  <button type="button" class="active" data-tab="console" role="tab" aria-selected="true">控制台</button>
+  <button type="button" data-tab="logs" role="tab" aria-selected="false">日志</button>
+</div>
+
+<section data-tab="console">
   <h2>姿态控制 <span class="tag" id="attState">连接中…</span></h2>
   <div class="att-grid">
     <canvas id="view3d" width="420" height="340"></canvas>
@@ -72,13 +104,20 @@
         <span class="hint" id="calibHint">保持静止 3 秒</span>
       </div>
       <div class="msg" id="calibMsg"></div>
+      <div style="display:flex;gap:10px;align-items:center;margin-top:10px;flex-wrap:wrap">
+        <button id="invYawBtn" class="gray" type="button" aria-pressed="false" onclick="toggleDirInv('yaw')">反转 yaw：关</button>
+        <button id="invPitchBtn" class="gray" type="button" aria-pressed="false" onclick="toggleDirInv('pitch')">反转 pitch：关</button>
+        <span class="hint" id="invHint">上行方向：yaw 正常 / pitch 正常</span>
+      </div>
+      <div class="msg" id="invMsg"></div>
+      <p class="hint" id="invDesc">方向反转只作用于上报给 S3 的姿态角（yaw → 自控 1 / GPIO2，pitch → 自控 2 / GPIO48，自控舵机来源为 IMU 时生效），页面数值与 3D 模型仍是传感器原始姿态；开关状态存 NVS，重启保持。</p>
       <p class="hint" id="attHint">开机自动用前 3 秒的静止姿态做零点；校准期间车端两路
         自控舵机自动回中立位，C3 掉线或数据无效时车端也会回中。</p>
     </div>
   </div>
 </section>
 
-<section>
+<section data-tab="console">
   <h2>设备信息</h2>
   <div class="row"><span>固件版本</span><b id="version">-</b></div>
   <div class="row"><span>IP 地址</span><b id="ip">-</b></div>
@@ -88,7 +127,45 @@
   <button class="gray" onclick="loadInfo()">刷新</button>
 </section>
 
-<section>
+<section data-tab="logs">
+  <h2>实时日志 <span class="hint" id="log-live-status">未开始</span></h2>
+  <div class="log-tools">
+    <button id="log-live-btn">● 实时日志</button>
+    <label><input type="checkbox" id="log-follow" checked> 自动滚动</label>
+    <span class="hint">页面切到后台自动暂停</span>
+  </div>
+  <div class="log-view" id="log-live-view"></div>
+  <p class="hint">设备端环缓冲只有 128 行：长时间离开后回来，中间丢的行会用灰色分隔行标出；页面最多保留最近 1000 行。</p>
+</section>
+
+<section data-tab="logs">
+  <h2>历史日志</h2>
+  <div class="msg err" id="log-store-msg" style="display:none"></div>
+  <div class="log-tools">
+    <select id="log-file-sel"></select>
+    <button id="log-reload">刷新列表</button>
+    <button id="log-download">下载本文件</button>
+  </div>
+  <div class="msg" id="log-dl-msg"></div>
+  <div class="log-tools">
+    <input type="text" id="log-search" placeholder="关键词搜索（回车执行）">
+    <button id="log-search-btn">搜索</button>
+    <button id="log-search-prev">上一条</button>
+    <button id="log-search-next">下一条</button>
+    <span class="hint" id="log-search-count"></span>
+  </div>
+  <div class="log-tools">
+    <span class="hint">级别</span>
+    <label><input type="checkbox" id="log-lv-e" checked> E</label>
+    <label><input type="checkbox" id="log-lv-w" checked> W</label>
+    <label><input type="checkbox" id="log-lv-i" checked> I</label>
+    <label><input type="checkbox" id="log-lv-d" checked> D</label>
+    <span class="hint">（按行首 E/W/I/D (ms) 前缀判定，无前缀续行不受过滤）</span>
+  </div>
+  <div class="log-view" id="log-file-view"></div>
+</section>
+
+<section data-tab="console">
   <h2>参数配置</h2>
   <form id="cfgForm" onsubmit="return saveCfg(event)">
     <label>WiFi 名称</label>
@@ -109,7 +186,7 @@
   </form>
 </section>
 
-<section>
+<section data-tab="console">
   <h2>固件升级</h2>
   <div class="row"><span>当前分区</span><b id="running">-</b></div>
   <div class="row"><span>备用分区</span><b id="other">-</b></div>
@@ -394,6 +471,62 @@ function fmtVec(v, digits) {
   return v.map(x => Number(x).toFixed(digits)).join(" / ");
 }
 
+/* 上行 yaw/pitch 方向反转：只影响 C3 → S3 的 IMU 帧，页面数值与 3D 模型
+ * 仍显示传感器原始姿态；状态由设备 NVS 持久化 */
+const attInvert = { yaw: false, pitch: false };
+let invBusy = false;
+
+function renderInv() {
+  for (const axis of ["yaw", "pitch"]) {
+    const on = !!attInvert[axis];
+    const btn = $(axis === "yaw" ? "invYawBtn" : "invPitchBtn");
+    if (!btn) continue;
+    btn.classList.toggle("inv-on", on);
+    btn.setAttribute("aria-pressed", on ? "true" : "false");
+    btn.textContent = (axis === "yaw" ? "反转 yaw" : "反转 pitch") + (on ? "：开" : "：关");
+  }
+  const hint = $("invHint");
+  if (hint) {
+    hint.textContent = "上行方向：" +
+      (attInvert.yaw ? "yaw 反转" : "yaw 正常") + " / " +
+      (attInvert.pitch ? "pitch 反转" : "pitch 正常");
+  }
+}
+
+async function toggleDirInv(axis) {
+  if (invBusy) return;
+  const msg = $("invMsg");
+  const next = { yaw: attInvert.yaw, pitch: attInvert.pitch };
+  next[axis] = !next[axis];
+  invBusy = true;
+  $("invYawBtn").disabled = true;
+  $("invPitchBtn").disabled = true;
+  msg.className = "msg";
+  msg.textContent = "切换中……";
+  try {
+    const r = await fetch("/api/attitude/invert", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(next),
+    });
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error || ("HTTP " + r.status));
+    attInvert.yaw = !!d.invert_yaw;
+    attInvert.pitch = !!d.invert_pitch;
+    msg.className = "msg ok";
+    msg.textContent = "已切换：" + (attInvert.yaw ? "yaw 反转" : "yaw 正常") +
+      " / " + (attInvert.pitch ? "pitch 反转" : "pitch 正常");
+  } catch (e) {
+    msg.className = "msg err";
+    msg.textContent = "切换失败：" + (e.message || e);
+  } finally {
+    invBusy = false;
+    $("invYawBtn").disabled = false;
+    $("invPitchBtn").disabled = false;
+    renderInv();
+  }
+}
+
 function applyAtt(d) {
   const stateEl = $("attState");
   let text, cls;
@@ -426,9 +559,9 @@ function applyAtt(d) {
     $("attBias").textContent = fmtVec(d.gyro_bias, 2) + " dps";
     $("attTemp").textContent = Number(d.temp_c).toFixed(1) + " °C";
     $("attHint").textContent = "MPU6050 六轴：pitch 由重力参考，稳定不漂；" +
-      "yaw 是陀螺积分的相对角度，时间长了会慢慢漂。" +
-      (d.mag_fusion ? "磁力计正在以很小权重修正 yaw，漂移会被慢慢拉回；" +
-        "磁场被干扰时自动暂停修正。"
+      "yaw 由三轴陀螺按 100Hz 投影到竖直轴积分，停稳时自动跟踪零偏。" +
+      (d.mag_fusion ? "磁力计在线：转动时暂停修正（避免滞后拖慢 yaw），" +
+        "停稳后以小权重把缓慢漂移拉回；磁场异常时跳过修正。"
                     : "未检测到磁力计，yaw 只靠陀螺积分。") +
       "校准期间车端两路自控舵机自动回中立位，C3 掉线或数据无效时也会回中。";
   } else if (isQmc) {
@@ -450,6 +583,11 @@ function applyAtt(d) {
   else if (d.valid) pct = 100;
   $("attBar").style.width = pct + "%";
   $("calibBtn").disabled = !!d.calibrating;
+  if (!invBusy && typeof d.invert_yaw === "boolean" && typeof d.invert_pitch === "boolean") {
+    attInvert.yaw = d.invert_yaw;
+    attInvert.pitch = d.invert_pitch;
+    renderInv();
+  }
   if (d.calibrating) {
     $("calibHint").textContent = "保持静止，剩余 " +
       ((total - done) / 1000).toFixed(1) + " 秒";
@@ -459,8 +597,10 @@ function applyAtt(d) {
   drawAttitude(d);
 }
 
+let attBusy = false;
 async function loadAtt() {
-  if (document.hidden) return;
+  if (document.hidden || attBusy) return;
+  attBusy = true;
   try {
     const r = await fetch("/api/attitude", { cache: "no-store" });
     if (!r.ok) throw new Error("HTTP " + r.status);
@@ -468,6 +608,8 @@ async function loadAtt() {
   } catch (e) {
     $("attState").textContent = "页面连不上设备";
     $("attState").className = "tag err";
+  } finally {
+    attBusy = false;
   }
 }
 
@@ -488,12 +630,425 @@ async function doCalib() {
   }
 }
 
+/* ---------------- 日志：实时 + 历史 + 下载 ---------------- */
+
+let logLiveOn = false, logLiveTimer = null, logLiveBusy = false, logLiveGen = 0;
+let logLiveCursor = null;   /* 下次要向 /api/logs/live 要 seq > cursor 的行 */
+let logLiveBoot = null;     /* 设备 boot 序号：变了就清屏，识别重启 */
+let logFileText = "", logFileName = "", logLoadToken = 0;
+let logDlBusy = false;      /* 防连点：一次下载未结束前忽略再次点击 */
+let logSearchKw = "", logHits = [], logHitIdx = -1;
+
+/* 设备无 NTP：把浏览器时间发给设备，用于日志文件的日期小时命名 */
+function logsClockSync() {
+  fetch("/api/logs/clock", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ts: Date.now() }),
+  }).catch(() => {});
+}
+
+function logsEsc(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function logsFmtSize(n) {
+  if (!Number.isFinite(n)) return "?";
+  if (n < 1024) return n + " B";
+  return Math.round(n / 1024) + " KB";
+}
+
+function logsDayGroup(ds) {
+  const dt = new Date(+ds.slice(0, 4), +ds.slice(4, 6) - 1, +ds.slice(6, 8));
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const diff = Math.round((today - dt) / 86400000);
+  return diff <= 0 ? "今天" : diff === 1 ? "昨天" : "更早";
+}
+
+function logsLiveToggle() {
+  if (logLiveOn) {
+    logLiveOn = false;
+    if (logLiveTimer) { clearInterval(logLiveTimer); logLiveTimer = null; }
+    $("log-live-btn").textContent = "● 实时日志";
+    $("log-live-status").textContent = "已停止";
+    $("log-live-status").className = "hint";
+    return;
+  }
+  logLiveOn = true;
+  logLiveGen++;
+  logLiveCursor = null;
+  logLiveBoot = null;
+  $("log-live-view").textContent = "";
+  $("log-live-btn").textContent = "■ 停止实时";
+  $("log-live-status").textContent = "轮询中…";
+  $("log-live-status").className = "hint";
+  logLivePoll();
+  logLiveTimer = setInterval(logLivePoll, 1000);
+}
+
+async function logLivePoll() {
+  if (!logLiveOn || logLiveBusy || document.hidden) return;
+  logLiveBusy = true;
+  const gen = logLiveGen;
+  try {
+    const url = "/api/logs/live" + (logLiveCursor === null ? "" : "?cursor=" + logLiveCursor);
+    const r = await fetch(url, { cache: "no-store" });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const d = await r.json();
+    if (!logLiveOn || gen !== logLiveGen) return;
+    if (!Number.isFinite(d.seq)) throw new Error("响应缺少 seq");
+    const view = $("log-live-view");
+    /* boot 变了 = 设备重启：seq 从 1 重数，光比较大小可能恰好撞上旧 cursor，
+     * 清屏并丢掉这一拍，下一拍按首帧拿最新 50 行 */
+    const bootKnown = Number.isFinite(d.boot);
+    const bootChanged = logLiveBoot !== null && bootKnown && d.boot !== logLiveBoot;
+    if (bootKnown && logLiveBoot === null) logLiveBoot = d.boot;
+    if (bootChanged) {
+      view.textContent = "";
+      logLiveCursor = null;
+      logLiveBoot = d.boot;
+    } else if (logLiveCursor !== null && d.seq < logLiveCursor) {
+      view.textContent = "";
+      logLiveCursor = null;
+    } else {
+      /* cursor 是最后收到的行，丢失的是 cursor+1..oldest-1，共 oldest-cursor-1 行；
+       * 恰好衔接（oldest == cursor+1）时为 0，不插提示 */
+      let gap = 0;
+      if (logLiveCursor !== null && Number.isFinite(d.oldest) && logLiveCursor < d.oldest) {
+        gap = Math.max(0, d.oldest - logLiveCursor - 1);
+      }
+      logsLiveAppend(view, d.lines, gap);
+      logLiveCursor = d.seq;
+    }
+    $("log-live-status").textContent = "轮询中… seq " + d.seq;
+    $("log-live-status").className = "hint";
+  } catch (e) {
+    $("log-live-status").textContent = "取日志失败：" + (e.message || e);
+    $("log-live-status").className = "err";
+  } finally {
+    logLiveBusy = false;
+  }
+}
+
+function logsLiveAppend(view, lines, gap) {
+  const follow = $("log-follow").checked;
+  if (gap > 0) {
+    const d = document.createElement("div");
+    d.className = "log-gap";
+    d.textContent = "— 丢失 " + gap + " 行 —";
+    view.appendChild(d);
+  }
+  const arr = Array.isArray(lines) ? lines : [];
+  for (const line of arr) {
+    const d = document.createElement("div");
+    const m = String(line).match(/^([EWID]) \(\d+\)/);
+    d.className = "log-line" + (m ? " log-lvl-" + m[1].toLowerCase() : "");
+    d.textContent = line;
+    view.appendChild(d);
+  }
+  /* DOM 只保留最近 1000 行；用户向上翻时把裁掉的高度补回 scrollTop，视口不跳 */
+  const overflow = view.children.length - 1000;
+  if (overflow > 0) {
+    const before = view.scrollHeight;
+    for (let i = 0; i < overflow; i++) view.removeChild(view.firstChild);
+    if (!follow) view.scrollTop -= before - view.scrollHeight;
+  }
+  if (follow) view.scrollTop = view.scrollHeight;
+}
+
+function logsFollowScroll() {
+  /* 向上滚自动暂停跟随，拉到底自动恢复 */
+  const el = $("log-live-view");
+  $("log-follow").checked = el.scrollTop + el.clientHeight >= el.scrollHeight - 4;
+}
+
+function logsRenderList(d) {
+  const sel = $("log-file-sel");
+  const storeMsg = $("log-store-msg");
+  if (d.storage_ok === false) {
+    storeMsg.textContent = "日志存储未挂载（" + (d.storage_err || "未知错误") +
+      "）：历史日志不可用，实时日志正常。需要 USB 重新烧录分区表，并擦除 storage 分区（旧 OTA 镜像残留会占住该区域）。";
+    storeMsg.style.display = "";
+  } else {
+    storeMsg.textContent = "";
+    storeMsg.style.display = "none";
+  }
+  const files = Array.isArray(d.files) ? d.files : [];
+  const items = [];
+  for (const f of files) {
+    if (!f || !f.f) continue;
+    let m = String(f.f).match(/^log_(\d{8})_(\d{2})\.log$/);
+    if (m) {
+      const ds = m[1];
+      items.push({ f: f.f, kind: "date", group: logsDayGroup(ds),
+        label: ds.slice(0, 4) + "-" + ds.slice(4, 6) + "-" + ds.slice(6, 8) + " " + m[2] + "时 · " +
+          logsFmtSize(f.size) + (f.cur ? " · 写入中" : "") });
+      continue;
+    }
+    m = String(f.f).match(/^log_b(\d{4})_(\d{3})\.log$/);
+    if (m) {
+      items.push({ f: f.f, kind: "boot", boot: +m[1], hh: +m[2], group: "未对时",
+        label: "未对时 (boot #" + (+m[1]) + " 第 " + (+m[2]) + " 小时) · " +
+          logsFmtSize(f.size) + (f.cur ? " · 写入中" : "") });
+      continue;
+    }
+    items.push({ f: f.f, kind: "other", group: "更早", label: f.f + " · " + logsFmtSize(f.size) });
+  }
+  if (!items.length) {
+    sel.innerHTML = '<option value="">' +
+      (d.storage_ok === false ? "（存储未挂载）" : "（暂无日志文件）") + '</option>';
+    return;
+  }
+  const buckets = {};
+  for (const it of items) (buckets[it.group] = buckets[it.group] || []).push(it);
+  sel.innerHTML = "";
+  for (const g of ["未对时", "今天", "昨天", "更早"]) {
+    const arr = buckets[g];
+    if (!arr || !arr.length) continue;
+    /* b 前缀文件排最前（时间序上位于同 boot 日期文件之前）；日期文件名排序=时间排序 */
+    arr.sort((a, b) => {
+      if (a.kind === "boot" && b.kind === "boot") return b.boot - a.boot || b.hh - a.hh;
+      if (a.kind === "boot") return -1;
+      if (b.kind === "boot") return 1;
+      return String(b.f).localeCompare(String(a.f));
+    });
+    const og = document.createElement("optgroup");
+    og.label = g;
+    for (const it of arr) {
+      const o = document.createElement("option");
+      o.value = it.f;
+      o.textContent = it.label;
+      og.appendChild(o);
+    }
+    sel.appendChild(og);
+  }
+  /* 默认选中正在写的文件，没有就选最新一个 */
+  sel.value = (typeof d.cur_file === "string" && items.some(it => it.f === d.cur_file))
+    ? d.cur_file : sel.options[0].value;
+}
+
+async function logsRefreshList() {
+  logsClockSync();
+  const sel = $("log-file-sel");
+  sel.innerHTML = '<option value="">加载中…</option>';
+  let ok = false;
+  try {
+    const r = await fetch("/api/logs/list", { cache: "no-store" });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    logsRenderList(await r.json());
+    ok = true;
+  } catch (_) {
+    sel.innerHTML = '<option value="">列表加载失败</option>';
+    $("log-store-msg").style.display = "none";
+  }
+  const name = ok ? sel.value : "";
+  if (name) logsLoadFile(name);
+  else { logFileText = ""; logFileName = ""; logsRenderFile(); }
+}
+
+async function logsLoadFile(name) {
+  if (!name) return;
+  const token = ++logLoadToken;
+  logFileName = name;
+  $("log-file-view").innerHTML = '<div class="log-gap">加载中…</div>';
+  let text = null, err = null;
+  try {
+    const r = await fetch("/api/logs/file?f=" + encodeURIComponent(name), { cache: "no-store" });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    text = await r.text();
+  } catch (e) { err = e; }
+  if (token !== logLoadToken) return;  /* 快速切换文件时丢弃过期响应 */
+  if (err !== null) {
+    logFileText = "";
+    $("log-file-view").innerHTML = '<div class="log-gap">加载失败：' + logsEsc(err.message || err) + '</div>';
+    $("log-search-count").textContent = "";
+    return;
+  }
+  logFileText = text;
+  logsRenderFile();
+}
+
+function logsHighlight(line, kw) {
+  if (!kw) return logsEsc(line);
+  const lower = line.toLowerCase(), k = kw.toLowerCase();
+  let out = "", i = 0;
+  for (;;) {
+    const j = lower.indexOf(k, i);
+    if (j < 0) return out + logsEsc(line.slice(i));
+    out += logsEsc(line.slice(i, j)) +
+      '<span class="log-hit">' + logsEsc(line.slice(j, j + k.length)) + '</span>';
+    i = j + k.length;
+  }
+}
+
+function logsRenderFile() {
+  const view = $("log-file-view");
+  logHits = [];
+  logHitIdx = -1;
+  if (!logFileName) {
+    view.innerHTML = '<div class="log-gap">（未选择文件）</div>';
+    $("log-search-count").textContent = "";
+    return;
+  }
+  if (!logFileText) {
+    view.innerHTML = '<div class="log-gap">（文件为空）</div>';
+    $("log-search-count").textContent = "";
+    return;
+  }
+  const lvOn = {
+    E: $("log-lv-e").checked, W: $("log-lv-w").checked,
+    I: $("log-lv-i").checked, D: $("log-lv-d").checked,
+  };
+  const lines = logFileText.split("\n");
+  if (lines.length && lines[lines.length - 1] === "") lines.pop();
+  let html = "";
+  for (const line of lines) {
+    const m = line.match(/^([EWID]) \(\d+\)/);
+    const lvl = m ? m[1] : null;
+    if (lvl && !lvOn[lvl]) continue;
+    html += '<div class="log-line' + (lvl ? " log-lvl-" + lvl.toLowerCase() : "") + '">' +
+      logsHighlight(line, logSearchKw) + '</div>';
+  }
+  view.innerHTML = html || '<div class="log-gap">（全部被级别过滤隐藏）</div>';
+  if (logSearchKw) {
+    logHits = Array.from(view.querySelectorAll("span.log-hit"));
+    $("log-search-count").textContent = "0/" + logHits.length;
+  } else {
+    $("log-search-count").textContent = "";
+  }
+  view.scrollTop = 0;
+}
+
+function logsApplySearch() {
+  logSearchKw = $("log-search").value.trim();
+  logsRenderFile();
+  if (logSearchKw && logHits.length) logsJump(1);
+}
+
+function logsJump(step) {
+  const n = logHits.length;
+  if (!n) return;
+  let idx;
+  if (logHitIdx < 0) idx = (step > 0) ? 0 : n - 1;
+  else idx = (logHitIdx + step + n) % n;
+  if (logHitIdx >= 0 && logHits[logHitIdx]) logHits[logHitIdx].classList.remove("cur");
+  logHitIdx = idx;
+  logHits[logHitIdx].classList.add("cur");
+  logHits[logHitIdx].scrollIntoView({ block: "nearest" });
+  $("log-search-count").textContent = (logHitIdx + 1) + "/" + n;
+}
+
+/* 下载状态提示：失败标红，普通提示用绿色 */
+function logsDlMsg(text, isErr) {
+  const el = $("log-dl-msg");
+  if (!el) return;
+  el.textContent = text || "";
+  el.className = "msg" + (text ? (isErr ? " err" : " ok") : "");
+}
+
+/* 手机浏览器下载：页面内 fetch 成 Blob，优先系统分享，不支持或失败再退回
+ * 对象 URL 的 <a download>（不新开标签页，避免手机下载管理器卡在“下载中”）。 */
+async function logsDownloadFile() {
+  if (logDlBusy) return;
+  /* 点击瞬间锁定本次文件名：之后用户切换选中文件不影响这次下载 */
+  const name = logFileName;
+  if (!name) { logsDlMsg("未选择文件", true); return; }
+  const btn = $("log-download");
+  logDlBusy = true;
+  btn.disabled = true;
+  btn.textContent = "下载中…";
+  logsDlMsg("", false);
+  try {
+    const r = await fetch("/api/logs/file?f=" + encodeURIComponent(name), { cache: "no-store" });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const blob = await r.blob();
+    if (!blob.size) { logsDlMsg("文件为空，没有可下载内容", true); return; }
+    try {
+      const file = new File([blob], name, { type: "text/plain" });
+      if (navigator.canShare && navigator.canShare({ files: [file] })) {
+        await navigator.share({ files: [file], title: name });
+        logsDlMsg("已调起系统分享，保存到文件即可", false);
+        return;
+      }
+    } catch (err) {
+      if (err && err.name === "AbortError") { logsDlMsg("已取消下载", false); return; }
+      /* 其它分享异常（如用户手势过期）继续走对象 URL 下载兜底 */
+    }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    logsDlMsg("已开始下载 " + name, false);
+  } catch (err) {
+    logsDlMsg("下载失败：" + ((err && err.message) || "请求失败"), true);
+  } finally {
+    logDlBusy = false;
+    btn.disabled = false;
+    btn.textContent = "下载本文件";
+  }
+}
+
+/* ---------------- 控制台 / 日志 tab ---------------- */
+
+let curTab = null;
+function showTab(name, keepHash) {
+  if (name !== "logs") name = "console";
+  document.querySelectorAll("section[data-tab]").forEach(sec => {
+    sec.hidden = sec.dataset.tab !== name;
+  });
+  document.querySelectorAll(".tabs button").forEach(btn => {
+    const on = btn.dataset.tab === name;
+    btn.classList.toggle("active", on);
+    btn.setAttribute("aria-selected", on ? "true" : "false");
+  });
+  if (curTab !== name) {
+    curTab = name;
+    window.scrollTo(0, 0);
+  }
+  if (!keepHash) {
+    history.replaceState(null, "",
+      name === "logs" ? "#logs" : location.pathname + location.search);
+  }
+}
+document.querySelectorAll(".tabs button").forEach(btn => {
+  btn.addEventListener("click", () => showTab(btn.dataset.tab));
+});
+window.addEventListener("hashchange", () => {
+  showTab(location.hash === "#logs" ? "logs" : "console", true);
+});
+showTab(location.hash === "#logs" ? "logs" : "console", true);
+
 drawAttitude(null);
+renderInv();
 loadAtt();
 setInterval(loadAtt, 200);
 
 loadInfo();
 setInterval(loadInfo, 3000);
+
+/* 日志绑定与初始化 */
+$("log-live-btn").onclick = logsLiveToggle;
+$("log-live-view").addEventListener("scroll", logsFollowScroll);
+$("log-file-sel").onchange = () => {
+  logsDlMsg("", false);  /* 换文件时清掉上一次的下载结果提示 */
+  logsLoadFile($("log-file-sel").value);
+};
+$("log-reload").onclick = logsRefreshList;
+$("log-download").onclick = logsDownloadFile;
+$("log-search-btn").onclick = logsApplySearch;
+$("log-search").addEventListener("keydown", e => { if (e.key === "Enter") logsApplySearch(); });
+$("log-search-prev").onclick = () => logsJump(-1);
+$("log-search-next").onclick = () => logsJump(1);
+["log-lv-e", "log-lv-w", "log-lv-i", "log-lv-d"].forEach(id => {
+  $(id).addEventListener("change", logsRenderFile);
+});
+logsClockSync();
+logsRefreshList();
 </script>
 </body>
 </html>

@@ -44,6 +44,15 @@ esp_err_t dev_cfg_store_load(dev_cfg_t *c)
         }
         (void)nvs_get_u32(h, "diam_x10", &c->diam_x10);
         (void)nvs_get_u32(h, "disc_ms", &c->disconnect_ms);
+        /* 读不到保持默认 false；用 uint8_t 临时变量，nvs_get_u8 只认 u8 */
+        uint8_t inv = 0;
+        if (nvs_get_u8(h, "inv_yaw", &inv) == ESP_OK) {
+            c->att_invert_yaw = (inv != 0);
+        }
+        inv = 0;
+        if (nvs_get_u8(h, "inv_pitch", &inv) == ESP_OK) {
+            c->att_invert_pitch = (inv != 0);
+        }
         nvs_close(h);
     }
 
@@ -77,8 +86,31 @@ esp_err_t dev_cfg_store_save(const dev_cfg_t *c)
         e = nvs_set_u32(h, "disc_ms", c->disconnect_ms);
     }
     if (e == ESP_OK) {
+        e = nvs_set_u8(h, "inv_yaw", (uint8_t)(c->att_invert_yaw ? 1 : 0));
+    }
+    if (e == ESP_OK) {
+        e = nvs_set_u8(h, "inv_pitch", (uint8_t)(c->att_invert_pitch ? 1 : 0));
+    }
+    if (e == ESP_OK) {
         e = nvs_commit(h);
     }
     nvs_close(h);
     return e;
+}
+
+uint32_t dev_cfg_store_next_boot_seq(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(NS, NVS_READWRITE, &h) != ESP_OK) {
+        return 0; /* 读不到就从头计数，只影响未对时文件的排序 */
+    }
+    uint32_t seq = 0;
+    nvs_get_u32(h, "bootseq", &seq);
+    seq++;
+    if (nvs_set_u32(h, "bootseq", seq) != ESP_OK || nvs_commit(h) != ESP_OK) {
+        nvs_close(h);
+        return 0;
+    }
+    nvs_close(h);
+    return seq;
 }
