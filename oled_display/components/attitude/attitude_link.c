@@ -12,7 +12,7 @@
  *
  * 采样与发送分离：
  *   采样任务按 100Hz 积分（匹配 MPU6050 的输出率），WS 发送拆到独立任务、
- *   50Hz 发最新快照。esp_websocket_client_send_text 在链路拥塞时最多阻塞到
+ *   25Hz 发最新快照。esp_websocket_client_send_text 在链路拥塞时最多阻塞到
  *   发送超时，放在采样循环里会把积分拖出缺口（丢角度、漂移、卡顿）。
  *
  * 坐标对齐：两条路径的 yaw 都以各自校准姿态为零点，所以第一次拿到两边都
@@ -44,7 +44,10 @@ static const char *TAG = "attlink";
 #define ATT_STALE_MS 1000     /* 超过 1s 没有新有效帧，姿态判失效，车端回中 */
 #define ATT_QMC_PERIOD_MS 50  /* QMC5883P 轮询节拍：attitude.c 滤波系数按 50ms 标定 */
 #define ATT_MAG_FAIL_LIMIT (ATT_FAIL_HOLD_MS / ATT_QMC_PERIOD_MS)
-#define ATT_TX_PERIOD_MS 20   /* WS 姿态帧 50Hz（车端 50ms 采样一拍） */
+/* WS 姿态帧 25Hz：车端 sampler 是 50ms(20Hz) 采样，50Hz 上行多出的帧车端
+ * 根本不读，只会更快填满 C3 的 TCP 发送缓冲（LWIP_TCP_SND_BUF=5760B，
+ * 50Hz×120B≈6KB/s 约 1s 就满），链路一抖动就触发发送超时断链。 */
+#define ATT_TX_PERIOD_MS 40
 
 /* 磁力计慢修门控：角速度残差低于此值并连续保持 QUIET_HOLD_MS 才修正，
  * 等磁力计自身的低通滞后跟上，转动中不拖 yaw；修之前再核对磁航向与陀螺
@@ -751,7 +754,7 @@ esp_err_t attitude_link_start(void)
     }
     /* 3072：只做 JSON 格式化 + WS 发送，不碰 I2C/融合。
      * 优先级 6：高于 httpd/ws(5) 与显示(4)，网页 10Hz 轮询/日志请求不拖
-     * 50Hz IMU 上行节拍；发送阻塞时它会主动让出 CPU。 */
+     * 25Hz IMU 上行节拍；发送阻塞时它会主动让出 CPU。 */
     if (xTaskCreate(attitude_tx_task, "att_tx", 3072, NULL, 6, NULL) != pdPASS) {
         ESP_LOGW(TAG, "att_tx task create failed, IMU uplink disabled");
     }

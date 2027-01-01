@@ -43,10 +43,13 @@ esp_err_t feed_ws_send_text(const char *text, size_t len)
     if (!s_state.ws_connected) {
         return ESP_ERR_INVALID_STATE;
     }
-    /* 100ms 足够：姿态帧只有一两百字节，超时说明链路已经不行了，
-     * 丢掉这一帧，下一拍再发；车端有 1s 超时回中兜底。 */
+    /* 3s：esp_websocket_client 一旦 transport_poll_write 超时就会 abort 整条
+     * 连接并重连 2s，日志里表现为 `Error transport_poll_write(0)` +
+     * `Reconnect after 2000 ms`。C3 APSTA 在手机下载日志/车端推相机预览时
+     * STA 发送缓冲会被占满 1-3s，100ms 超时会把瞬时拥塞放大成反复断链；
+     * 这里让发送等缓冲排空，att_tx 阻塞期间不会补发旧帧。 */
     int sent = esp_websocket_client_send_text(s_client, text, (int)len,
-                                              pdMS_TO_TICKS(100));
+                                              pdMS_TO_TICKS(3000));
     return sent < 0 ? ESP_FAIL : ESP_OK;
 }
 

@@ -20,6 +20,7 @@
 #include "esp_partition.h" /* 挂载失败时判断分区是否出厂空（全 0xFF） */
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "esp_littlefs.h"
 
 #include "log_core.h"
@@ -1063,10 +1064,16 @@ static esp_err_t handle_logs_file(httpd_req_t *req)
     char buf[2048];
     esp_err_t e = ESP_OK;
     size_t r;
+    int chunks = 0;
     while ((r = fread(buf, 1, sizeof(buf), fp)) > 0) {
         e = httpd_resp_send_chunk(req, buf, r);
         if (e != ESP_OK) {
             break;
+        }
+        /* 车端 AP 同时承载 C3 STA 的 IMU/遥测和手机页面；整文件连续下发会
+         * 饿住空口，每 4KB 让出一拍，避免把 C3 的 WS 上行挤到发送超时。 */
+        if ((++chunks & 1) == 0) {
+            vTaskDelay(1);
         }
     }
     fclose(fp);

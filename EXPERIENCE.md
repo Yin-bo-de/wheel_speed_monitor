@@ -120,5 +120,12 @@
 - 模块/场景：C3 `oled_display/main/bench_log.c` 与车端 `main/bench_log.c` 的 `flush_once()`。
 - 现象：`log_20270101_10 3.log` 里 `att`/`tx`/`rx` 周期日志约一半缺行，且 att 时间戳相位不变（任务在跑，是日志管线丢行）。
 - 根因：`log_ring_copy_from` 返回的 `next` 是下一条将写入的 seq，不是本批最后一行的 seq；`s_flush_cursor = next` 让下一批从 `next+1` 开始，跳过 seq=next。文件写入慢时每轮循环都丢一行，还会把脏行切成小批反复 `fsync`。
-- 做法：两处都改为 `s_flush_cursor = next - 1;`（游标语义=最后消费的 seq，与空洞跳过路径 `oldest_seq-1` 一致）。
-- 验证：C3/S3 固件均编译通过；日志语义与 `log_core` 单测一致，待真机日志确认周期行不再缺。
+- 做法：两处都改为 `s_flush_cursor = snap[n - 1].seq;`（游标语义=本批实际写出的最后一行；不能写 next-1，n==cap 时仍会跳过未拷完的剩余行）。
+- 验证：C3/S3 固件均编译通过；2027-01-01 新日志 `log_20270101_21.log` 83s 内 att/tx/rx 83/83/82 行、无 >1.2s 缺口，周期行不再缺。
+
+### EXP-20270101-04 C3 WS 发送 100ms 超时触发 abort 断链：`transport_poll_write(0)` + Reconnect 2000ms
+- 模块/场景：C3 `feed_ws_send_text()` 50Hz IMU 上行 + `esp_websocket_client`；车端 `log_20270101_21 4.log`、C3 `log_20270101_21 3.log`。
+- 现象：自测时反复 WS 断开；C3 日志 `Error transport_poll_write(0)` → `esp_transport_write() returned 0` → `Reconnect after 2000 ms` → `ws disconnected`，每次断 2-3s，S3 侧 `ws recv body failed -1 (len=117)` / `WS client disconnected`，舵机回中立位再跳。
+- 根因：`esp_websocket_client_send_text(..., pdMS_TO_TICKS(100))` 把 100ms 传给 `esp_transport_ws_send_raw`，`esp_websocket_client` 对 `wlen==0` 直接 `abort_connection`。C3 是 APSTA，手机走 C3 软 AP 下日志或车端推相机预览时，STA 空口被占 1-3s，C3 的 TCP 发送缓冲（LWIP_TCP_SND_BUF=5760B，50Hz×120B≈6KB/s 约 1s 满）写不进去，100ms 超时立刻升级为整条连接 abort+重连。
+- 做法：C3 上行发送超时 100ms→3000ms（让缓冲排空，att_tx 阻塞不补发旧帧）；IMU 上行 50Hz→25Hz（车端 sampler 是 20Hz，减少缓冲压力）；C3/S3 `/api/logs/file` chunked 下发每 4KB `vTaskDelay(1)` 让出空口/CPU，避免软 AP 整文件下载饿死 STA。
+- 验证：C3 v0.9.2 / S3 v1.12.8 编译通过；真机待测应不再出现 `transport_poll_write(0)` 断链。
