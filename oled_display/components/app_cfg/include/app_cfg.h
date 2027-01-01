@@ -45,8 +45,8 @@
 
 /* ---------------- 周期性调试日志 ----------------
  * 周期打印：姿态解算结果（att）、S3 下行遥测摘要（rx）、C3 上行 IMU 帧（tx）。
- * 单位 ms，0 = 关闭。三行合计约 400B/s；日志总量配额 768KiB，写满会删最旧
- * 的整小时文件腾空间，新日志持续落盘（见 bench_log.c 的 LOG_QUOTA）。 */
-#define APP_CFG_LOG_PERIOD_MS 1000u
+ * 单位 ms，0 = 关闭。3s 一行，三行合计约 130B/s；日志总量配额 768KiB，写满
+ * 会删最旧的整小时文件腾空间，新日志持续落盘（见 bench_log.c 的 LOG_QUOTA）。 */
+#define APP_CFG_LOG_PERIOD_MS 3000u
 
 #endif /* APP_CFG_H */
